@@ -1,0 +1,479 @@
+"""Regression tests. All writes, processes, repositories and history are isolated."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+from qoder_worker import cli_backend as cli
+from qoder_worker import history, installer, server
+from qoder_worker.jobs import JobManager
+
+
+@contextmanager
+def temporary_env(**values):
+    # patch.dict(os.environ) clears unrelated empty Git configuration on Windows.
+    old = {k: os.getenv(k) for k in values}
+    try:
+        os.environ.update(values)
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+SCRIPT = r"""
+import sys, json, time
+from pathlib import Path
+prompt = sys.argv[-1]
+model = sys.argv[sys.argv.index("-m")+1] if "-m" in sys.argv else "default"
+if prompt == "slow":
+    Path("started").touch()
+    time.sleep(2)
+    Path("late-write").touch()
+if prompt == "write":
+    Path("a.txt").write_text("worker\n")
+if prompt == "unknown" and model != "Auto":
+    print("Error: model missing not found", file=sys.stderr)
+    sys.exit(1)
+if prompt == "partial":
+    print(json.dumps({"type":"assistant","message":"not done"}))
+    sys.exit(0)
+if prompt == "invalid":
+    print("{}")
+    sys.exit(0)
+if prompt == "report":
+    report = {"summary":"ok", "verification":"passed", "tests":["demo passed"]}
+    print(json.dumps({"type":"result","result":"<worker_report>"+json.dumps(report)+"</worker_report>"}))
+    sys.exit(0)
+if prompt == "flood":
+    print('z' * 100000, file=sys.stderr)
+    for _ in range(500):
+        print(json.dumps({"type":"assistant","message":"x"*1000}))
+print(json.dumps({"type":"result", "subtype":"success","result":"ok token=TESTSECRET",
+                  "total_credits":1.625, "model":model}))
+"""
+
+
+class RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.enterContext(
+            temporary_env(
+                QODER_WORKER_HOME=str(self.root / "state"),
+                QODER_WORKER_LOGS="on",
+                QODER_WORKER_DAILY_CREDITS="0",
+                QODER_WORKER_ROOTS="",
+            )
+        )
+        script = self.root / "fake.py"
+        script.write_text(SCRIPT, "utf8")
+        original = cli.spawn_streaming_process
+
+        def spawn(binary, prepared):
+            actual = cli.PreparedCommand([sys.executable, str(script), *prepared.argv[1:]], prepared.cwd)
+            return original(sys.executable, actual)
+
+        self.enterContext(patch.object(cli, "spawn_streaming_process", side_effect=spawn))
+        self.manager = JobManager(max_jobs=1)
+        self.addCleanup(self.manager.shutdown)
+
+    def opts(self, prompt="test", **kw):
+        return cli.RunOptions(prompt, str(self.repo), binary=sys.executable, **kw)
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", *args], check=True, cwd=self.repo, capture_output=True, text=True, encoding="utf8"
+        ).stdout
+
+    def init(self):
+        self.git("init")
+        f = self.repo / "a.txt"
+        f.write_text("base\n")
+        self.git("add", "a.txt")
+        self.commit()
+        return f
+
+    def commit(self):
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "fixture",
+        )
+
+    def test_same_numstat_untracked_unicode_and_staged(self):
+        f = self.init()
+        f.write_text("before\n")
+        new = self.repo / "folder" / "中文 名.txt"
+        new.parent.mkdir()
+        new.write_text("old\n")
+        snap = cli.capture_git_snapshot(str(self.repo))
+        f.write_text("after\n")
+        new.write_text("new\n")
+        result = cli.build_git_summary(str(self.repo), snap)
+        self.assertEqual(result["changed_during_run"], ["a.txt", "folder/中文 名.txt"])
+        self.assertEqual(result["preexisting_modified"], result["changed_during_run"])
+        self.git("add", "a.txt")
+        staged = cli.build_git_summary(str(self.repo), snap)
+        self.assertIn("a.txt", staged["diff_stat"])
+        self.assertEqual(staged["staged"], ["a.txt"])
+        self.assertEqual(staged["unstaged"], [])
+
+    def test_committed_changes_and_untouched_prior_edits(self):
+        f = self.init()
+        (self.repo / "old").touch()
+        before = cli.capture_git_snapshot(str(self.repo))
+        f.write_text("new\n")
+        self.git("add", "a.txt")
+        self.commit()
+        summary = cli.build_git_summary(str(self.repo), before)
+        self.assertEqual(summary["changed_during_run"], ["a.txt"])
+
+    def test_managed_worktree_is_used_and_retained(self):
+        f = self.init()
+        f.write_text("unsaved main tree\n")
+        job = self.manager.start(self.opts("write", worktree="isolated"))
+        result = self.manager.wait_or_status(job["job_id"], wait_sec=30)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "completed")
+        wt = result["worktree"]
+        self.assertEqual(wt["integration_status"], "pending_review")
+        self.assertTrue(wt["source_dirty_excluded"])
+        self.assertTrue(wt["overlap_checked"])
+        self.assertEqual(wt["source_overlaps"], ["a.txt"])
+        self.assertEqual(result["changed_files"], ["a.txt"])
+        self.assertEqual(result["git"]["branch"], wt["branch"])
+        self.assertEqual(Path(wt["path"], "a.txt").read_text(), "worker\n")
+        self.assertEqual(f.read_text(), "unsaved main tree\n")
+        self.assertEqual(history.previous(job["job_id"])["worktree"], wt)
+
+    def test_sync_cancel_stops_process(self):
+        async def exercise():
+            with (
+                patch.object(server, "jobs", self.manager),
+                patch.object(cli, "resolve_qoder_binary", return_value=sys.executable),
+            ):
+                task = asyncio.create_task(
+                    server.qoder_run("slow", str(self.repo), include_git_summary=False)
+                )
+                async with asyncio.timeout(5):
+                    while not (self.repo / "started").exists():
+                        await asyncio.sleep(0.02)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                job_id = self.manager.list_jobs()["jobs"][0]["job_id"]
+                result = await asyncio.to_thread(self.manager.wait_until_done, job_id)
+                self.assertEqual(result["status"], "cancelled")
+                self.assertIsNotNone(result["exit_code"])
+                await asyncio.sleep(2.1)
+                self.assertFalse((self.repo / "late-write").exists())
+
+        asyncio.run(exercise())
+
+    def test_same_cwd_writers_serialized(self):
+        manager = JobManager(max_jobs=3)
+        self.addCleanup(manager.shutdown)
+        first = manager.start(self.opts("slow", include_git_summary=False))
+        second = manager.start(self.opts("write", include_git_summary=False))
+        self.assertEqual(second["status"], "queued")
+        manager.cancel(first["job_id"])
+        self.assertEqual(manager.wait_or_status(second["job_id"], wait_sec=10)["status"], "completed")
+        self.assertTrue((self.repo / "a.txt").is_file())
+
+    def test_queue_and_cancel(self):
+        a = self.manager.start(self.opts("slow", read_only=True))
+        b = self.manager.start(self.opts("write"))
+        self.assertEqual(b["status"], "queued")
+        self.assertEqual(self.manager.cancel(b["job_id"])["status"], "cancelled")
+        self.assertEqual(self.manager.cancel(a["job_id"])["status"], "cancelled")
+        self.assertFalse((self.repo / "a.txt").exists())
+
+    def test_partial_stream_not_success(self):
+        job = self.manager.start(self.opts("partial", read_only=True))
+        result = self.manager.wait_until_done(job["job_id"])
+        self.assertFalse(result["ok"])
+        self.assertIn("without a final result", result["stderr"])
+
+    def test_invalid_json_object_not_success(self):
+        self.assertFalse(cli.execute_qoder_sync(self.opts("invalid", read_only=True))["ok"])
+
+    def test_task_routing_matrix(self):
+        expected = {
+            None: ("Qwen4-Max", None),
+            "development": ("Qwen4-Max", None),
+            "complex": ("Qwen4-Max", "high"),
+            "algorithm": ("DeepSeek-V4-Pro", "high"),
+            "large_repo": ("Kimi-K3.1-Pro", "high"),
+            "review": ("GLM-5.4", "high"),
+            "support": ("Auto", None),
+            "quick": ("Fast", None),
+        }
+        with temporary_env(QODER_WORKER_MODEL=""):
+            for kind, (model, effort) in expected.items():
+                with self.subTest(kind=kind):
+                    args = cli.build_command("qoder.exe", self.opts(task_type=kind)).argv
+                    self.assertEqual(args[args.index("-m") + 1], model)
+                    if effort:
+                        self.assertEqual(args[args.index("--reasoning-effort") + 1], effort)
+                    else:
+                        self.assertNotIn("--reasoning-effort", args)
+            with self.assertRaises(ValueError):
+                cli.build_command("qoder.exe", self.opts(task_type="typo"))
+
+    def test_explicit_model_and_effort_precedence(self):
+        with temporary_env(QODER_WORKER_MODEL="my-default"):
+            self.assertEqual(cli.route(self.opts()).model, "my-default")
+            self.assertEqual(cli.route(self.opts(task_type="complex")).model, "Qwen4-Max")
+            chosen = cli.route(
+                self.opts(task_type="complex", model="DeepSeek-V4-Pro", reasoning_effort="max")
+            )
+            self.assertEqual((chosen.model, chosen.reasoning_effort), ("DeepSeek-V4-Pro", "max"))
+            for override in [{"model": "custom"}, {"thinking": "disabled"}, {"thinking_budget": 1000}]:
+                self.assertIsNone(cli.route(self.opts(task_type="complex", **override)).reasoning_effort)
+
+    def test_review_is_independent_and_read_only(self):
+        for keyword in [{"continue_last": True}, {"session_id": "old"}, {"fork_session": True}]:
+            with self.assertRaises(ValueError):
+                self.manager.start(self.opts(task_type="review", **keyword))
+        args = cli.build_command(
+            "qoder.exe", self.opts(task_type="review", permission_mode="bypass_permissions")
+        ).argv
+        self.assertIn("dont_ask", args)
+        self.assertIn("--tools", args)
+        self.assertNotIn("bypass_permissions", args)
+        start = self.manager.start(self.opts(task_type="review"))
+        self.assertTrue(start["read_only"])
+        self.assertEqual(start["model"], "GLM-5.4")
+        result = self.manager.wait_until_done(start["job_id"])
+        self.assertEqual(result["task_type"], "review")
+        self.assertEqual(result["selected_model"], "GLM-5.4")
+        self.assertEqual(result["reasoning_effort"], "high")
+        self.assertTrue(result["ok"], result)
+
+    def test_review_does_not_silently_fall_back(self):
+        result = cli.execute_qoder_sync(self.opts("unknown", task_type="review"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["model_retries"], 0)
+
+    def test_model_retry_resets_effort(self):
+        result = cli.execute_qoder_sync(self.opts("unknown", task_type="algorithm", read_only=True))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["requested_model"], "DeepSeek-V4-Pro")
+        self.assertEqual(result["selected_model"], "Auto")
+        self.assertIsNone(result["reasoning_effort"])
+
+    def test_model_retry_and_history(self):
+        result = cli.execute_qoder_sync(self.opts("unknown", model="missing", read_only=True))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["model"], "Auto")
+        self.assertEqual(result["model_retries"], 1)
+        self.assertEqual(result["verification"]["status"], "unverified")
+        self.assertEqual(history.stats("month", self.repo)["credits"], 1.625)
+        self.assertEqual(history.stats("week")["model_retries"], 1)
+        self.assertTrue(self.manager.wait_or_status(result["job_id"])["historical"])
+        self.assertNotIn("response", history.previous(result["job_id"]))
+        result = cli.execute_qoder_sync(
+            self.opts("unknown", model="missing", model_fallback=False, read_only=True)
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["model_retries"], 0)
+
+    def test_report_is_not_independent_verification(self):
+        result = cli.execute_qoder_sync(self.opts("report", include_git_summary=False))
+        self.assertEqual(result["verification"]["worker_reported"], "passed")
+        self.assertEqual(result["verification"]["status"], "unverified")
+        self.assertEqual(result["worker_report"]["tests"], ["demo passed"])
+
+    def test_optional_budget(self):
+        cli.execute_qoder_sync(self.opts(read_only=True))
+        with temporary_env(QODER_WORKER_DAILY_CREDITS="1"):
+            self.assertEqual(cli.execute_qoder_sync(self.opts("write"))["status"], "blocked")
+            self.assertFalse((self.repo / "a.txt").exists())
+
+    def test_logging_and_output_limits(self):
+        result = cli.execute_qoder_sync(self.opts("PLACEHOLDER_PROMPT", read_only=True))
+        content = Path(result["log_path"]).read_text()
+        self.assertNotIn("PLACEHOLDER_PROMPT", content)
+        self.assertNotIn("TESTSECRET", content)
+        with temporary_env(QODER_WORKER_LOGS="off"):
+            job = self.manager.start(self.opts("flood", read_only=True))
+            result = self.manager.wait_or_status(job["job_id"], wait_sec=10, include_events=1000)
+            self.assertEqual(result["status"], "completed")
+            self.assertIsNone(result["log_path"])
+            self.assertLessEqual(len(result["recent_events"]), 40)
+
+    def test_research_modes_and_web_isolation(self):
+        (self.repo / "private.txt").write_text("SYNTHETIC")
+        for mode, expected in {
+            "local": ["Read", "Glob", "Grep"],
+            "web": ["WebSearch", "WebFetch"],
+            "hybrid": ["Read", "Glob", "Grep", "WebSearch", "WebFetch"],
+        }.items():
+            with self.subTest(mode=mode), temporary_env(QODER_WORKER_ROOTS=str(self.repo)):
+                prepared = cli.build_command(
+                    sys.executable, self.opts(mode=mode, permission_mode="bypass_permissions")
+                )
+                try:
+                    args = prepared.argv
+                    start = args.index("--tools") + 1
+                    end = next(i for i in range(start, len(args)) if args[i].startswith("--"))
+                    self.assertEqual(args[start:end], expected)
+                    self.assertIn("dont_ask", args)
+                    self.assertIn("--strict-mcp-config", args)
+                    self.assertNotIn("bypass_permissions", args)
+                    denied = args[args.index("--disallowed-tools") + 1].split(",")
+                    self.assertTrue({"Write", "Edit", "Bash", "ImageUnderstand", "mcp_call"} <= set(denied))
+                    if mode == "local":
+                        self.assertNotIn("--allowed-tools", args)
+                        self.assertIn("WebSearch", denied)
+                    else:
+                        self.assertEqual(args[args.index("--allowed-tools") + 1], "WebSearch,WebFetch")
+                    if mode == "web":
+                        self.assertIn("--no-session-persistence", args)
+                        self.assertNotIn(str(self.repo), args)
+                        self.assertEqual(args[args.index("-w") + 1], prepared.cwd)
+                        self.assertFalse(list(Path(prepared.cwd).iterdir()))
+                        self.assertTrue({"Read", "Glob", "Grep"} <= set(denied))
+                    else:
+                        self.assertEqual(prepared.cwd, str(self.repo))
+                finally:
+                    prepared.cleanup()
+                if mode == "web":
+                    self.assertFalse(Path(prepared.cwd).exists())
+
+    def test_invalid_combinations_are_never_upgraded(self):
+        for opt in [
+            {"mode": "invalid"},
+            {"mode": "execution", "read_only": True},
+            {"mode": "execution", "task_type": "review"},
+            *[
+                {"mode": "web", k: v}
+                for k, v in {
+                    "session_id": "x",
+                    "continue_last": True,
+                    "fork_session": True,
+                    "attachments": ["x"],
+                    "add_dirs": [str(self.repo)],
+                    "worktree": "x",
+                    "agent": "x",
+                    "allowed_tools": "Bash",
+                    "disable_mcp": False,
+                    "disallowed_tools": "WebSearch,WebFetch",
+                }.items()
+            ],
+        ]:
+            with self.subTest(opt=opt), self.assertRaises(ValueError):
+                cli.build_command(sys.executable, self.opts(**opt))
+        with self.assertRaisesRegex(ValueError, "inline limit"):
+            cli.build_command(sys.executable, self.opts("a" * 20000, mode="web"))
+
+    def test_restrictions_and_model_selection(self):
+        argv = cli.build_command(
+            sys.executable, self.opts(mode="hybrid", task_type="review", disallowed_tools="WebFetch")
+        ).argv
+        self.assertEqual(argv[argv.index("--allowed-tools") + 1], "WebSearch")
+        self.assertIn("GLM-5.4", argv)
+        self.assertIn("high", argv)
+        for perm in cli.PERMISSION_MODES:
+            argv = cli.build_command(
+                sys.executable, self.opts(mode="execution", permission_mode=perm, disallowed_tools="Bash")
+            ).argv
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], perm)
+            self.assertNotIn("--tools", argv)
+            self.assertEqual(argv[argv.index("--disallowed-tools") + 1], "Bash")
+
+    def test_web_job_does_not_inspect_git_or_keep_temp_workspace(self):
+        with patch("qoder_worker.jobs.capture_git_snapshot") as snapshot:
+            start = self.manager.start(self.opts(mode="web"))
+            self.assertEqual(start["mode"], "web")
+            self.assertTrue(start["read_only"])
+            self.assertEqual(self.manager.list_jobs()["jobs"][0]["mode"], "web")
+            result = self.manager.wait_until_done(start["job_id"])
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["cwd"], str(self.repo))
+            self.assertEqual(result["permission_mode"], "dont_ask")
+            self.assertIn("research_warning", result)
+            self.assertEqual(result["tools_used"], [])
+            snapshot.assert_not_called()
+            self.assertNotIn("git", result)
+            prepared = cli.spawn_streaming_process.call_args.args[1]
+            self.assertFalse(Path(prepared.cwd).exists())
+
+    def test_path_and_permission_policy(self):
+        argv = cli.build_command(sys.executable, self.opts(read_only=True)).argv
+        idx = argv.index("--tools")
+        self.assertEqual(argv[idx + 1 : idx + 4], ["Read", "Glob", "Grep"])
+        for keyword in [{"agent": "x"}, {"disable_mcp": False}, {"allowed_tools": "Write"}]:
+            with self.assertRaises(ValueError):
+                cli.build_command(sys.executable, self.opts(read_only=True, **keyword))
+        with temporary_env(QODER_WORKER_ROOTS=str(self.repo)):
+            with self.assertRaises(ValueError):
+                cli.build_command(sys.executable, self.opts(add_dirs=[str(self.root)]))
+            with self.assertRaises(ValueError):
+                cli.build_command(sys.executable, self.opts(attachments=[str(self.root / "fake.py")]))
+
+    @unittest.skipUnless(os.name == "nt", "Windows command line")
+    def test_utf16_prompt(self):
+        prep = cli.build_command("qoder.exe", self.opts("😀" * 17000))
+        try:
+            self.assertEqual(len(prep.temp_files), 1)
+        finally:
+            prep.cleanup()
+
+    def test_failed_login_probe_is_unknown(self):
+        with patch.object(
+            cli,
+            "_run_quick_command",
+            return_value=subprocess.CompletedProcess([], 1, "", "status query failed"),
+        ):
+            result = cli.get_cli_status(binary=sys.executable)
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["logged_in"])
+        self.assertNotIn("version", result)
+
+    def test_reinstall_preserves_both_hosts(self):
+        cx = self.root / "cx"
+        ag = self.root / "ag"
+        cx.mkdir()
+        ag.mkdir()
+        cfg = cx / "config.toml"
+        cfg.write_text(
+            "[mcp_servers.qoder_worker]\nenabled=false\ntool_timeout_sec=789\n"
+            '[mcp_servers.qoder_worker.env]\nMY_SETTING="old"\n'
+        )
+        ag_cfg = ag / "mcp_config.json"
+        ag_cfg.write_text('{"mcpServers":{"other":{},"qoder-worker":{"env":{"MY_SETTING":"old"}}}}')
+        for overrides in [{"cli_bin": "custom", "default_model": "custom"}, {}]:
+            common = dict(root=installer.repo_root(), python_exe=Path(sys.executable), **overrides)
+            installer.install_codex(codex_dir=cx, **common)
+            installer.install_antigravity(plugin_dir=ag, **common)
+        entry = tomllib.loads(cfg.read_text())["mcp_servers"]["qoder_worker"]
+        self.assertFalse(entry["enabled"])
+        self.assertEqual(entry["tool_timeout_sec"], 789)
+        ag_servers = json.loads(ag_cfg.read_text())["mcpServers"]
+        self.assertIn("other", ag_servers)
+        for host in [entry, ag_servers["qoder-worker"]]:
+            self.assertEqual(
+                host["env"], {"QODER_CLI_BIN": "custom", "QODER_WORKER_MODEL": "custom", "MY_SETTING": "old"}
+            )

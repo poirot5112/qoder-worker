@@ -1,0 +1,21 @@
+[project]
+name = "qoder-worker"
+version = "0.5.0"
+description = "MCP server and shared orchestration skill enabling Codex and Antigravity to delegate tasks to Qoder CLI (qoderclicn / qodercli)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0,<3.0.0",
+    "tomlkit>=0.13.0",
+]
+
+[project.scripts]
+qoder-worker-mcp = "qoder_worker.server:main"
+qoder-worker-setup = "qoder_worker.installer:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qoder_worker"]

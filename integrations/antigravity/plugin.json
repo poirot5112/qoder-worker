@@ -1,0 +1,14 @@
+{
+  "name": "qoder-worker",
+  "displayName": "Qoder Worker",
+  "version": "0.5.0",
+  "description": "Delegate public web research, codebase exploration, editing, refactoring, and testing to local Qoder CLI (qoderclicn / qodercli) on demand via MCP, while keeping planning and review in your primary model.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/qoder-worker",
+    "/qoder-worker 帮我梳理这个仓库的目录结构和核心入口",
+    "/qoder-worker 检索近期公开学术报告并给出原文链接",
+    "/qoder-worker 对照官方文档检查当前项目的 API 用法",
+    "/qoder-worker 给当前改动补齐单元测试并跑通"
+  ]
+}
