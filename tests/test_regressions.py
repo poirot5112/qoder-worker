@@ -46,6 +46,9 @@ if prompt == "write":
 if prompt == "unknown" and model != "Auto":
     print("Error: model missing not found", file=sys.stderr)
     sys.exit(1)
+if prompt == "nested":
+    block={"type":"tool_use","name":"Bash"}
+    print(json.dumps({"type":"stream_event","event":{"type":"content_block_start","content_block":block}}))
 if prompt == "partial":
     print(json.dumps({"type":"assistant","message":"not done"}))
     sys.exit(0)
@@ -206,6 +209,7 @@ class RegressionTests(unittest.TestCase):
         b = self.manager.start(self.opts("write"))
         self.assertEqual(b["status"], "queued")
         self.assertEqual(self.manager.cancel(b["job_id"])["status"], "cancelled")
+        self.assertEqual(history.stats(task_id=b["task_id"])["cancelled"], 1)
         self.assertEqual(self.manager.cancel(a["job_id"])["status"], "cancelled")
         self.assertFalse((self.repo / "a.txt").exists())
 
@@ -214,6 +218,31 @@ class RegressionTests(unittest.TestCase):
         result = self.manager.wait_until_done(job["job_id"])
         self.assertFalse(result["ok"])
         self.assertIn("without a final result", result["stderr"])
+
+    def test_inherited_pipe_preserves_final_result_with_warning(self):
+        from qoder_worker.jobs import Output
+
+        def run(job, prepared):
+            output = Output(job, self.manager._lock)
+            output.finished = output.pipe_open = True
+            output.state["result_text"] = "answer"
+            return output, 0, False
+
+        with patch.object(self.manager, "_run_process", side_effect=run):
+            start = self.manager.start(self.opts())
+            done = self.manager.wait_until_done(start["job_id"])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(done["response"], "answer")
+        self.assertIn("open output pipe", done["execution_warning"])
+        self.assertEqual(done["verification"]["status"], "unverified")
+
+    def test_sync_execution_streams(self):
+        self.assertFalse(cli.execute_qoder_sync(self.opts("partial"))["ok"])
+        result = cli.execute_qoder_sync(self.opts("nested", task_type="experiment"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["tools_used"], ["Bash"])
+        self.assertNotIn("execution_warning", result)
+        self.assertEqual(result["delegation"]["execution_with_activity"], 1)
 
     def test_invalid_json_object_not_success(self):
         self.assertFalse(cli.execute_qoder_sync(self.opts("invalid", read_only=True))["ok"])
@@ -322,6 +351,49 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(result["status"], "completed")
             self.assertIsNone(result["log_path"])
             self.assertLessEqual(len(result["recent_events"]), 40)
+
+    def test_compact_wait_preserves_full_response_and_blockers(self):
+        full = {
+            "ok": True,
+            "response": "full evidence",
+            "worker_report": {"summary": "summary", "tests": ["demo"], "verification": "passed"},
+        }
+
+        def wait(**extra):
+            with patch.object(server.jobs, "wait_or_status", return_value={**full, **extra}):
+                return asyncio.run(server.qoder_job_wait(job_id="job", compact=True))
+
+        short = wait()
+        self.assertNotIn("response", short)
+        self.assertTrue(short["response_omitted"])
+        for case in [
+            {"permission_denials": ["Bash"]},
+            {"execution_warning": "blocked"},
+            {"response_truncated": True},
+            {"ok": False},
+            {"worker_report": {}},
+            {"worker_report": {"summary": "fail", "tests": ["bad"], "verification": "failed"}},
+        ]:
+            self.assertEqual(wait(**case)["response"], "full evidence")
+        with patch.object(server.jobs, "wait_or_status", return_value=full):
+            self.assertEqual(asyncio.run(server.qoder_job_wait(job_id="job")), full)
+
+    def test_read_only_delegation_does_not_count_as_execution(self):
+        start = self.manager.start(self.opts(mode="local", task_type="algorithm"))
+        result = self.manager.wait_until_done(start["job_id"])
+        task_id = start["task_id"]
+        review = cli.execute_qoder_sync(self.opts(task_id=task_id, task_type="review"))
+        self.assertEqual(result["task_id"], task_id)
+        self.assertEqual(review["delegation"]["research"], 1)
+        self.assertEqual(review["delegation"]["review"], 1)
+        self.assertEqual(review["delegation"]["execution"], 0)
+        self.assertIn("No completed execution", review["delegation"]["guidance"])
+        run = cli.execute_qoder_sync(self.opts(task_id=task_id, task_type="experiment"))
+        self.assertIn("execution_warning", run)
+        self.assertEqual(run["delegation"]["experiment"], 1)
+        self.assertFalse(run["delegation"]["command_calls_observed"])
+        self.assertEqual(history.previous(run["job_id"])["task_id"], task_id)
+        self.assertEqual(history.stats(task_id=task_id)["runs"], 3)
 
     def test_research_modes_and_web_isolation(self):
         (self.repo / "private.txt").write_text("SYNTHETIC")

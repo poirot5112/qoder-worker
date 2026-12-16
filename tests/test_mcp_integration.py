@@ -168,6 +168,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 no_session_persistence=True,
                 cwd=str(self.cwd),
                 model_fallback=False,
+                task_id=result["task_id"],
                 prompt="In this temporary fixture use Write to create only result.txt containing TEST_OK. "
                 "Then use Bash to run python -m unittest in this directory. Report what you did.",
                 timeout_sec=90,
@@ -187,10 +188,35 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["git"]["review_available"])
             self.assertEqual(result["verification"]["status"], "unverified")
             self.assertEqual(result["selected_model"], "Qwen4-Max")
+            (self.cwd / "benchmark.py").write_text(
+                "import pathlib, json\n"
+                "out = {str(n): (n-2)**2 for n in range(4)}\n"
+                "pathlib.Path('scores.json').write_text(json.dumps(out))\nprint(out)\n"
+            )
+            experiment = await call(
+                session,
+                "qoder_run",
+                cwd=str(self.cwd),
+                task_id=start["task_id"],
+                task_type="experiment",
+                no_session_persistence=True,
+                model_fallback=False,
+                timeout_sec=150,
+                prompt="Use Bash to run python benchmark.py once. No edits. This evaluates all four candidates 0 to 3. "
+                "Minimize the score against baseline 0. Report the best candidate and score, include scores.json in artifacts.",
+            )
+            self.assertTrue(experiment["ok"], experiment)
+            self.assertEqual(experiment["selected_model"], "DeepSeek-V4-Pro")
+            self.assertIn("Bash", experiment["tools_used"])
+            self.assertNotIn("execution_warning", experiment)
+            self.assertEqual(
+                json.loads((self.cwd / "scores.json").read_text()), {"0": 4, "1": 1, "2": 0, "3": 1}
+            )
             review = await call(
                 session,
                 "qoder_ask",
                 task_type="review",
+                task_id=start["task_id"],
                 cwd=str(self.cwd),
                 prompt="Independently read result.txt. Report its exact contents and path.",
                 no_session_persistence=True,
@@ -202,8 +228,14 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(review["reasoning_effort"], "high")
             self.assertTrue(review["read_only"])
             self.assertEqual(review["mode"], "local")
-            info = await call(session, "qoder_stats")
-            self.assertEqual(info["completed"], 3)
+            info = await call(session, "qoder_stats", task_id=start["task_id"])
+            self.assertEqual(info["completed"], 4)
+            self.assertEqual(info["delegation"], review["delegation"])
+            for stage in ["research", "execution", "experiment", "review"]:
+                self.assertEqual(info["delegation"][stage], 1)
+            self.assertTrue(info["delegation"]["command_calls_observed"])
+            self.assertTrue(info["delegation"]["edit_calls_observed"])
+            print("Task coverage", info["delegation"])
             print(
                 "Live Qoder credits",
                 info["credits"],

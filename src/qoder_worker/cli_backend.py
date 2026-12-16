@@ -71,10 +71,13 @@ EXECUTION_SYSTEM_APPEND = (
     "You are acting as an execution worker delegated by an orchestrator model. "
     "Stay strictly within the requested scope, avoid unrelated refactors or destructive commands "
     "(such as deleting data, force-pushing, or running git reset --hard unless explicitly requested). "
-    "Report what changed and the evidence. Unless the task specifies an exact response, end with "
+    "Own the requested implementation end to end. Inspect relevant code, implement authorized changes, "
+    "run relevant checks, diagnose failures and iterate within scope. Respect explicit restrictions. "
+    "Return concise evidence and artifact paths instead of raw logs. Unless the task specifies an exact response, end with "
     "a JSON object inside <worker_report>...</worker_report> using fields summary (string), "
     "tests (array of command and outcome strings), risks (array of strings), "
     "needs_review (array of file:line strings), and verification (passed, failed or not_run). "
+    "Include artifacts, metrics, and next_steps as arrays of short strings when relevant. "
     "Only report tests that actually ran. Do not commit, merge or delete worktrees unless requested."
 )
 
@@ -399,6 +402,7 @@ class RunOptions:
     model_fallback: bool = True
     task_type: TaskType | None = None
     mode: Mode | None = None
+    task_id: str | None = None
 
 
 @dataclass
@@ -529,6 +533,14 @@ def build_command(binary: str, opts: RunOptions) -> PreparedCommand:
         sys_parts = [READ_ONLY_SYSTEM_APPEND]
     else:
         sys_parts = [EXECUTION_SYSTEM_APPEND, WEB_PRIVACY]
+    if opts.task_type == "experiment":
+        sys_parts.append(
+            "Run the experiment within the supplied bounds. Establish a reproducible baseline, compare candidates "
+            "under identical conditions and validate the best on held-out data where possible. "
+            "Respect the specified trial/time limits. Stop on the target, a blocker or diminishing returns. "
+            "Keep the best working version and preserve existing results. Record configurations, seeds, metrics, "
+            "regressions and reproduction commands. Report incomplete coverage and avoid external submissions."
+        )
     if opts.task_type == "review":
         sys_parts.append(
             "Review independently. Test the requirements against the actual code. "
@@ -926,7 +938,7 @@ def finish_parsed(
             if isinstance(raw, dict):
                 result["worker_report"] = {
                     k: [x[:500] for x in raw[k][:50] if isinstance(x, str)]
-                    for k in ("tests", "risks", "needs_review")
+                    for k in ("tests", "risks", "needs_review", "metrics", "artifacts", "next_steps")
                     if isinstance(raw.get(k), list)
                 }
                 if isinstance(raw.get("summary"), str):

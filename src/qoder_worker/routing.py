@@ -1,13 +1,17 @@
 """Explicit task routing shared by the MCP tools and CLI command builder."""
 
 import os
+import re
+import uuid
 from dataclasses import replace
 from typing import Literal, get_args
 
 ResearchMode = Literal["local", "web", "hybrid"]
 Mode = Literal[ResearchMode, "execution"]
 
-TaskType = Literal["development", "complex", "algorithm", "large_repo", "review", "support", "quick"]
+TaskType = Literal[
+    "development", "complex", "algorithm", "large_repo", "experiment", "review", "support", "quick"
+]
 
 DEFAULT_MODEL = "Qwen4-Max"
 TASK_MODELS = {
@@ -15,16 +19,23 @@ TASK_MODELS = {
     "complex": DEFAULT_MODEL,
     "algorithm": "DeepSeek-V4-Pro",
     "large_repo": "Kimi-K3.1-Pro",
+    "experiment": "DeepSeek-V4-Pro",
     "review": "GLM-5.4",
     "support": "Auto",
     "quick": "Fast",
 }
-DEEP_TASKS = {"complex", "algorithm", "large_repo", "review"}
+DEEP_TASKS = {"complex", "algorithm", "large_repo", "review", "experiment"}
 HIGH_EFFORT_MODELS = {TASK_MODELS[t].casefold() for t in DEEP_TASKS}
 
 
 def default_model():
     return os.getenv("QODER_WORKER_MODEL", "").strip() or DEFAULT_MODEL
+
+
+def validate_task_id(value):
+    if value is not None and not re.fullmatch(r"task-[0-9a-f]{32}", value):
+        raise ValueError("Reuse task_id from a previous call or omit it for a new goal.")
+    return value
 
 
 def route(opts):
@@ -65,6 +76,10 @@ def route(opts):
             "Choose hybrid if project context is needed."
         )
     read_only = mode != "execution"
+    if task == "experiment" and read_only:
+        raise ValueError(
+            "experiment runs commands. Use execution if authorized or algorithm for read-only design."
+        )
     if read_only and (opts.agent or opts.allowed_tools or not opts.disable_mcp):
         raise ValueError(
             "Research modes use built-in tools only. Omit agent and allowed_tools, keep disable_mcp=true."
@@ -74,6 +89,7 @@ def route(opts):
         model=model,
         reasoning_effort=effort,
         mode=mode,
+        task_id=validate_task_id(opts.task_id) or "task-" + uuid.uuid4().hex,
         read_only=read_only,
         permission_mode="dont_ask" if read_only else opts.permission_mode,
         no_session_persistence=opts.no_session_persistence or mode == "web",

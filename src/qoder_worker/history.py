@@ -7,6 +7,8 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .routing import validate_task_id
+
 
 def worker_home():
     root = Path(os.getenv("QODER_WORKER_HOME", "").strip() or "~/.qoder-worker").expanduser()
@@ -26,12 +28,18 @@ def _connect():
     conn.execute("""CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY, day TEXT, finished TEXT, project TEXT, model TEXT,
         status TEXT, duration REAL, credits REAL, retries INTEGER, worktree TEXT)""")
+    # A side table leaves positional INSERTs from still-running 0.5 clients compatible.
+    conn.execute("""CREATE TABLE IF NOT EXISTS delegation_runs (
+        run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, stage TEXT, mode TEXT, task_type TEXT,
+        selected_model TEXT, edit_seen INTEGER, command_seen INTEGER, reported TEXT)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS delegation_task ON delegation_runs(task_id)")
     return conn
 
 
 def record_run(result, project, model, retries):
     now = datetime.now()
-    with closing(_connect()) as db:
+    with closing(_connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute(
             "INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
@@ -48,18 +56,124 @@ def record_run(result, project, model, retries):
             ),
         )
 
+        if result.get("task_id"):
+            tools = set(result.get("tools_used", []))
+            mode = result["mode"]
+            task = result.get("task_type")
+            if mode == "execution":
+                stage = "experiment" if task == "experiment" else "execution"
+            else:
+                stage = "review" if task == "review" else "research"
+            db.execute(
+                "INSERT OR REPLACE INTO delegation_runs VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    result["job_id"],
+                    validate_task_id(result["task_id"]),
+                    stage,
+                    mode,
+                    task,
+                    result.get("selected_model"),
+                    bool(tools.intersection({"Write", "Edit", "MultiEdit", "NotebookEdit"})),
+                    "Bash" in tools,
+                    result.get("verification", {}).get("worker_reported"),
+                ),
+            )
+
+
+JOIN = " FROM runs LEFT JOIN delegation_runs ON run_id=id "
+FIELDS = "task_id, stage, mode, task_type, selected_model, edit_seen, command_seen, reported"
+
 
 def previous(job_id):
     with closing(_connect()) as db:
         db.row_factory = sqlite3.Row
-        row = db.execute("SELECT * FROM runs WHERE id=?", (job_id,)).fetchone()
+        row = db.execute("SELECT runs.*, " + FIELDS + JOIN + "WHERE id=?", (job_id,)).fetchone()
         if row:
             data = dict(row)
-            data["worktree"] = json.loads(data["worktree"])
+            data["worktree"] = json.loads(data["worktree"] or "null")
             return dict(data, job_id=job_id, historical=True, ok=data["status"] == "completed")
 
 
-def stats(period="today", project=None):
+def _coverage(db, where, params):
+    # Counts are activity signals only. They cannot certify test outcomes or a valid review.
+    rows = db.execute(
+        "SELECT stage, status, edit_seen, command_seen, reported, credits"
+        + JOIN
+        + where
+        + " ORDER BY runs.rowid",
+        params,
+    )
+    data = {
+        "research": 0,
+        "execution": 0,
+        "experiment": 0,
+        "review": 0,
+        "incomplete": 0,
+        "edit_calls_observed": False,
+        "command_calls_observed": False,
+        "execution_with_activity": 0,
+        "reported_passed": 0,
+        "reported_failed": 0,
+        "credits": 0.0,
+        "unmetered": 0,
+    }
+    review_since_execution = False
+    latest_verification = None
+    for r in rows:
+        if r["credits"] is None:
+            data["unmetered"] += 1
+        else:
+            data["credits"] += r["credits"]
+        if r["stage"] in ("execution", "experiment"):
+            review_since_execution = False
+        if r["status"] != "completed":
+            data["incomplete"] += 1
+            continue
+        data[r["stage"]] += 1
+        if r["stage"] == "review":
+            review_since_execution = True
+        if r["stage"] in ("execution", "experiment"):
+            latest_verification = r["reported"]
+            data["edit_calls_observed"] |= bool(r["edit_seen"])
+            data["command_calls_observed"] |= bool(r["command_seen"])
+            if r["command_seen"] or (r["stage"] == "execution" and r["edit_seen"]):
+                data["execution_with_activity"] += 1
+        if r["reported"] in ("passed", "failed"):
+            data["reported_" + r["reported"]] += 1
+    data["credits"] = round(data["credits"], 4)
+    if not (data["execution"] or data["experiment"]):
+        data["guidance"] = (
+            "No completed execution. For authorized implementation or experiments delegate the hands-on work with qoder_start(mode='execution')."
+        )
+    elif latest_verification == "failed":
+        data["guidance"] = (
+            "The latest completed execution reported failed verification. Inspect failures and re-test before acceptance."
+        )
+    elif not data["execution_with_activity"]:
+        data["guidance"] = (
+            "No required edit or shell invocation observed in completed work. Check outputs and permissions."
+        )
+    elif not review_since_execution:
+        data["guidance"] = (
+            "Check results directly. For important changes request a fresh task_type='review' with a different model."
+        )
+    else:
+        data["guidance"] = (
+            "Check that a different reviewer inspected the latest implementation. Verify changes and key results directly."
+        )
+    return data
+
+
+def task_coverage(task_id):
+    with closing(_connect()) as db:
+        db.row_factory = sqlite3.Row
+        return _coverage(db, " WHERE task_id=?", [validate_task_id(task_id)])
+
+
+def stats(period=None, project=None, task_id=None):
+    validate_task_id(task_id)
+    if period is None:
+        period = "all" if task_id else "today"
     today = date.today()
     start = {
         "today": today,
@@ -69,11 +183,16 @@ def stats(period="today", project=None):
     }[period]
     where = " WHERE day>=?"
     params = [start.isoformat()]
+    if task_id:
+        where += " AND task_id=?"
+        params.append(task_id)
     if project:
         where += " AND project=?"
         params.append(str(Path(project).expanduser().resolve()))
     with closing(_connect()) as db:
         db.row_factory = sqlite3.Row
+
+        db.execute("BEGIN")
 
         def aggregate(key=None):
             cols = (
@@ -88,19 +207,22 @@ def stats(period="today", project=None):
                 round(avg(status='completed'),4) completion_rate"""
             )
             group = " GROUP BY " + key + " ORDER BY runs DESC LIMIT 100" if key else ""
-            return [dict(row) for row in db.execute("SELECT " + cols + " FROM runs" + where + group, params)]
+            return [dict(row) for row in db.execute("SELECT " + cols + JOIN + where + group, params)]
 
         recent = [
             dict(r)
             for r in db.execute(
-                "SELECT id job_id, finished, project, model, status, credits FROM runs"
+                "SELECT id job_id, finished, project, model, status, duration, credits, "
+                + FIELDS
+                + JOIN
                 + where
-                + " ORDER BY finished DESC LIMIT 20",
+                + " ORDER BY finished DESC, runs.rowid DESC LIMIT 20",
                 params,
             )
         ]
         return {
             "period": period,
+            **({"task_id": task_id, "delegation": _coverage(db, where, params)} if task_id else {}),
             **aggregate()[0],
             "by_model": aggregate("model"),
             "by_project": aggregate("project"),

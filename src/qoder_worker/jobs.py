@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 
 from . import cli_backend as cli
 from .git_review import capture_git_snapshot, create_worktree, review_worktree
-from .history import previous, record_run, setting, stats
+from .history import previous, record_run, setting, stats, task_coverage
 from .routing import route
 
 MAX_RETAINED_JOBS = 50
@@ -52,6 +52,7 @@ class Output:
         self.stderr = ""
         self.error = None
         self.finished = False
+        self.pipe_open = False
         self.activity = False
         self.tools_used = set()
         self.available_tools = None
@@ -62,7 +63,12 @@ class Output:
         if kind == "system" and item.get("subtype") == "init" and isinstance(item.get("tools"), list):
             self.available_tools = [v[:80] for v in item["tools"][:100] if isinstance(v, str)]
         if kind in ("tool_use", "stream_event"):
-            self._add_tool(item.get("tool"))
+            self._add_tool(item.get("tool") or item.get("name"))
+        event = item.get("event")
+        if kind == "stream_event" and isinstance(event, dict) and event.get("type") == "content_block_start":
+            block = event.get("content_block")
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                self._add_tool(block.get("name"))
         if kind == "assistant" and isinstance(item.get("message"), dict):
             content = item["message"].get("content")
             if isinstance(content, list):
@@ -149,7 +155,7 @@ class JobManager:
         opts = route(opts)
         opts = replace(
             opts,
-            output_format="stream-json" if stream or opts.mode in ("web", "hybrid") else "json",
+            output_format="stream-json" if stream or opts.mode != "local" else "json",
             cwd=cli.validate_cwd(opts.cwd),
             timeout_sec=max(5, int(opts.timeout_sec)),
         )
@@ -203,6 +209,7 @@ class JobManager:
                 job.status = "finalizing"
         result.update(
             job_id=job.id,
+            task_id=job.opts.task_id,
             cwd=job.opts.cwd,
             read_only=job.opts.read_only,
             mode=job.opts.mode,
@@ -216,16 +223,21 @@ class JobManager:
         )
         if job.worktree:
             result["worktree"] = {**job.worktree, **review_worktree(job.worktree, result.get("git", {}))}
-        try:
-            record_run(result, job.project, job.model, job.retries)
-        except Exception as exc:  # noqa: BLE001 - preserve the task result on telemetry failure
-            result["history_error"] = str(exc)
+        self._record(job, result)
         with self._lock:
             self._finish(job, result)
             if not isolated and not job.opts.read_only:
                 self._writing.discard(os.path.normcase(job.project))
             self._active -= 1
             self._dispatch()
+
+    @staticmethod
+    def _record(job, result):
+        try:
+            record_run(result, job.project, job.model, job.retries)
+            result["delegation"] = task_coverage(job.opts.task_id)
+        except Exception as exc:  # noqa: BLE001 - preserve the task result on telemetry failure
+            result["history_error"] = str(exc)
 
     def _finish(self, job, result):
         job.status = result["status"]
@@ -268,6 +280,7 @@ class JobManager:
                     and not job.retries
                     and opts.model.lower() != "auto"
                     and opts.task_type != "review"
+                    and not output.pipe_open
                     and not output.activity
                     and not parsed.permission_denials
                     and not parsed.session_id
@@ -310,12 +323,26 @@ class JobManager:
                 )
                 if opts.output_format == "stream-json":
                     result["tools_used"] = sorted(output.tools_used)
+                    if opts.task_type == "experiment" and "Bash" not in output.tools_used:
+                        result["execution_warning"] = (
+                            "No shell invocation observed for experiment. Check artifacts and raw results."
+                        )
+                    elif opts.mode == "execution" and output.tools_used.isdisjoint(
+                        {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"}
+                    ):
+                        result["execution_warning"] = (
+                            "No edit or shell invocation observed. Check permissions and actual outcomes."
+                        )
                     if opts.read_only and output.available_tools is not None:
                         result["available_tools"] = output.available_tools
                     if opts.mode in ("web", "hybrid") and output.tools_used.isdisjoint(cli.WEB_TOOLS):
                         result["research_warning"] = (
                             "No WebSearch or WebFetch call observed. Verify sources before relying on this answer."
                         )
+                if output.pipe_open:
+                    result["execution_warning"] = (
+                        "CLI exited with an open output pipe. Check for running descendants and verify artifacts before proceeding."
+                    )
                 return result
             finally:
                 prepared.cleanup()
@@ -343,7 +370,9 @@ class JobManager:
             for thread in readers:
                 thread.join(3)
                 if thread.is_alive():
-                    output.error = "CLI output pipe did not close."
+                    output.pipe_open = True
+                    if not output.finished:
+                        output.error = output.error or "CLI output pipe did not close."
             if proc.poll() is None:
                 raise RuntimeError(f"Could not confirm termination of process {proc.pid}.")
             job.pid = None
@@ -356,6 +385,7 @@ class JobManager:
         return {
             "ok": True,
             "job_id": job.id,
+            "task_id": job.opts.task_id,
             "status": job.status,
             "pid": job.pid,
             "cwd": job.opts.cwd,
@@ -396,6 +426,7 @@ class JobManager:
             items = [
                 {
                     "job_id": j.id,
+                    "task_id": j.opts.task_id,
                     "status": j.status,
                     "cwd": j.opts.cwd,
                     "read_only": j.opts.read_only,
@@ -420,6 +451,7 @@ class JobManager:
                 result = {
                     "ok": False,
                     "job_id": job_id,
+                    "task_id": job.opts.task_id,
                     "status": "cancelled",
                     "duration_sec": 0,
                     "cwd": job.project,
@@ -427,10 +459,16 @@ class JobManager:
                     "mode": job.opts.mode,
                     "permission_mode": job.opts.permission_mode,
                 }
-                self._finish(job, result)
+                result["task_type"] = job.opts.task_type
+                result["selected_model"] = job.opts.model
+                job.status = "finalizing"
             else:
                 job.status = "cancelling"
-            return job
+                return job
+        self._record(job, result)
+        with self._lock:
+            self._finish(job, result)
+        return job
 
     def cancel(self, job_id):
         job = self.request_cancel(job_id)

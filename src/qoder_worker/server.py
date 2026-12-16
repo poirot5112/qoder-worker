@@ -24,8 +24,13 @@ MAX_RECURSION_DEPTH = 1
 SERVER_INSTRUCTIONS = (
     "Qoder Worker delegates public research, repository exploration, editing, and testing to local Qoder CLI "
     "(preferring CN `qoderclicn`, falling back to `qodercli`/`qoder`). "
-    "MANUAL TRIGGER ONLY: invoke only when the user explicitly calls `qoder-worker` "
-    "(e.g., `/qoder-worker`, `$qoder-worker`, or a clear request to delegate) or asks to delegate to Qoder. "
+    "Start delegation on explicit /qoder-worker, $qoder-worker or a clear request. "
+    "Continue for follow-ups to that goal in this conversation without another trigger. "
+    "Respect pause, stop and scope changes. Do not extend to unrelated tasks unless conversation mode is on. "
+    "For substantial authorized work, give Qoder the main implementation, testing, fixes and parameter sweeps. "
+    "Do not stop at read-only research or duplicate the entire investigation. "
+    "Use qoder_start(mode='execution', task_type='experiment') for bounded iterative trials. "
+    "Keep the task_id returned by the first call across stages and follow-ups. Check delegation and report usage. "
     "Once invoked, follow the `qoder-worker` skill: treat the user's text as a normal request and "
     "automatically classify, pick tool (`qoder_ask`/`qoder_run`/`qoder_start`) and model "
     "using task_type. Independently choose mode for each call without asking the user. "
@@ -64,13 +69,15 @@ async def _run_and_wait(opts: RunOptions) -> dict[str, Any]:
 
 @mcp.tool(
     name="qoder_stats",
-    description="Local completion and reported credit statistics. No CLI call. Calendar periods use local time.",
+    description="Local job statistics without a CLI call. Pass task_id to check research, execution, experiment, review and credits for one goal. Default period is all for task_id, today otherwise.",
     annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False),
 )
 async def qoder_stats(
-    period: Literal["today", "week", "month", "all"] = "today", cwd: str | None = None
+    period: Literal["today", "week", "month", "all"] | None = None,
+    cwd: str | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(stats, period, cwd)
+    return await asyncio.to_thread(stats, period, cwd, task_id)
 
 
 def _recursion_guard() -> dict[str, Any] | None:
@@ -118,8 +125,10 @@ async def qoder_status(
         "Choose read-only mode by task: web for public search or URLs without project access (no files or reused sessions), "
         "hybrid for project plus web, local (default) for project only. No shell or edits. "
         "WebSearch and WebFetch are built in and need no MCP. "
+        "Research alone will not implement changes. Use qoder_start for authorized execution. "
         "Use task_type='review' for an independent review without a previous session. "
-        "Manual delegation only: call only when the user asks to delegate to Qoder or invokes `qoder-worker`."
+        "For explicit delegation or its follow-ups. Omit task_id for a new goal, reuse it across stages. "
+        "task_id only groups jobs and never resumes sessions or grants permissions."
     ),
     annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True),
 )
@@ -141,6 +150,7 @@ async def qoder_ask(
     timeout_sec: int = 300,
     max_response_chars: int = 16_000,
     mode: ResearchMode | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     blocked = _recursion_guard()
     if blocked:
@@ -148,6 +158,7 @@ async def qoder_ask(
     opts = RunOptions(
         prompt=prompt,
         mode=mode,
+        task_id=task_id,
         cwd=cwd,
         read_only=True,
         model=model,
@@ -178,7 +189,8 @@ async def qoder_ask(
         "Choose local, web or hybrid for read-only research. Only explicitly trusted tasks may use bypass_permissions. "
         "Review git changes and verification separately. "
         "For tasks likely exceeding a few minutes or running in parallel, prefer `qoder_start`. "
-        "Manual delegation only: call only when the user asks to delegate to Qoder or invokes `qoder-worker`."
+        "For explicit delegation or its follow-ups. Omit task_id for a new goal, reuse it across stages. "
+        "task_id only groups jobs and never resumes sessions or grants permissions."
     ),
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True),
 )
@@ -208,6 +220,7 @@ async def qoder_run(
     include_git_summary: bool = True,
     max_response_chars: int = 20_000,
     mode: Mode | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     blocked = _recursion_guard()
     if blocked:
@@ -215,6 +228,7 @@ async def qoder_run(
     opts = RunOptions(
         prompt=prompt,
         mode=mode,
+        task_id=task_id,
         cwd=cwd,
         read_only=False,
         model=model,
@@ -250,8 +264,10 @@ async def qoder_run(
         "Use for long-running tasks (to avoid MCP timeouts) or parallel subtasks (optionally with `worktree`). "
         "Choose mode=local (project), web (public web only), hybrid (both) for read-only research, "
         "or execution for edits and tests (default unless read_only or review). "
-        "Poll or wait via `qoder_job_wait`. "
-        "Manual delegation only: call only when the user asks to delegate to Qoder or invokes `qoder-worker`."
+        "For iterative benchmarks, pass task_type='experiment' with baseline, metrics, limits and stop criteria. "
+        "Use qoder_job_wait with wait_sec=60 to 180 and include_events=0 for long runs. "
+        "For explicit delegation or its follow-ups. Omit task_id for a new goal, reuse it across stages. "
+        "task_id only groups jobs and never resumes sessions or grants permissions."
     ),
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True),
 )
@@ -282,6 +298,7 @@ async def qoder_start(
     include_git_summary: bool = True,
     max_response_chars: int = 20_000,
     mode: Mode | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     blocked = _recursion_guard()
     if blocked:
@@ -289,6 +306,7 @@ async def qoder_start(
     opts = RunOptions(
         prompt=prompt,
         mode=mode,
+        task_id=task_id,
         cwd=cwd,
         read_only=read_only,
         model=model,
@@ -322,7 +340,8 @@ async def qoder_start(
     description=(
         "Wait up to `wait_sec` (0 to poll immediately) for a background Qoder job from `qoder_start`, "
         "returning live progress events or the final result and `git` summary. "
-        "Omit `job_id` to list recent background jobs."
+        "Set compact=true to omit duplicate prose for successful structured reports. "
+        "Repeat with compact=false for the full answer. Omit job_id to list recent background jobs."
     ),
     annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False),
 )
@@ -330,13 +349,30 @@ async def qoder_job_wait(
     job_id: str | None = None,
     wait_sec: int = 30,
     include_events: int = 8,
+    compact: bool = False,
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         jobs.wait_or_status,
         job_id,
         wait_sec=wait_sec,
         include_events=include_events,
     )
+    report = result.get("worker_report") or {}
+    if (
+        compact
+        and result.get("ok")
+        and report.get("summary")
+        and report.get("verification") == "passed"
+        and report.get("tests")
+        and not result.get("permission_denials")
+        and not result.get("execution_warning")
+        and not result.get("response_truncated")
+        and "response" in result
+    ):
+        result = dict(result)
+        result.pop("response")
+        result["response_omitted"] = True
+    return result
 
 
 @mcp.tool(
