@@ -19,7 +19,9 @@ from .metering import Meter
 from .routing import route
 
 MAX_RETAINED_JOBS = 50
+MAX_SYNC_SEC = 1650
 MAX_BACKGROUND_SEC = 3600
+FINISH_GRACE_SEC = 30
 MAX_LINE = 2_000_000
 MAX_STDERR = 64_000
 
@@ -45,15 +47,18 @@ class Job:
     requested_model: str | None = None
     background: bool = False
     limit_sec: int = 0
+    grace_sec: int = 0
+    grace_granted: bool = False
     last_activity: float | None = None
     meter: Meter = field(default_factory=Meter)
     experiment: Experiment | None = None
     tools_seen: set[str] = field(default_factory=set)
 
     def remaining(self, now):
+        total = self.limit_sec + self.grace_sec
         if self.started is None:
-            return self.limit_sec
-        return max(0.0, self.limit_sec - (now - self.started))
+            return total
+        return max(0.0, total - (now - self.started))
 
     def warning_window(self):
         return min(180, self.limit_sec * 0.20)
@@ -167,11 +172,12 @@ class Output:
 
 
 class JobManager:
-    def __init__(self, max_jobs=None):
+    def __init__(self, max_jobs=None, finish_grace_sec=FINISH_GRACE_SEC):
         self._lock = threading.RLock()
         self._jobs: dict[str, Job] = {}
         self._queue = deque()
         self._limit = max_jobs or setting("MAX_JOBS", 3, 1, 16)
+        self._finish_grace_sec = max(0, int(finish_grace_sec))
         self._active = 0
         self._writing = set()
         self._closed = False
@@ -263,6 +269,8 @@ class JobManager:
             task_type=job.opts.task_type,
             reasoning_effort=job.opts.reasoning_effort,
         )
+        if job.grace_sec:
+            result["finish_grace_sec"] = job.grace_sec
         if job.experiment:
             result["experiment"] = job.experiment.snapshot()
             try:
@@ -379,7 +387,7 @@ class JobManager:
                     job.status = "finalizing"
                 stderr = output.stderr
                 if timed_out:
-                    stderr += f"\nTimed out after {job.limit_sec}s."
+                    stderr += f"\nTimed out after {job.limit_sec + job.grace_sec}s."
                 result = cli.finish_parsed(
                     parsed=parsed,
                     run_id=job.id,
@@ -449,7 +457,19 @@ class JobManager:
                         except OSError:
                             job.experiment.reason = "signal_failed"
                     if left <= 0:
-                        expired = proc.poll() is None
+                        if proc.poll() is not None:
+                            break
+                        if job.experiment and not job.grace_granted and job.experiment.acknowledged():
+                            cap = MAX_BACKGROUND_SEC if job.background else MAX_SYNC_SEC
+                            grace = min(self._finish_grace_sec, max(0, cap - job.limit_sec))
+                            if grace > 0:
+                                job.grace_granted = True
+                                job.grace_sec = grace
+                                job.events.append(
+                                    f"Granted {grace}s grace for acknowledged experiment wrap-up"
+                                )
+                                continue
+                        expired = True
                         break
         finally:
             if group:
@@ -505,18 +525,20 @@ class JobManager:
                     "status": job.status,
                     "error": "Only active, unexpired background jobs can be extended.",
                 }
-            if not job.limit_sec <= timeout_sec <= MAX_BACKGROUND_SEC:
+            floor = job.limit_sec + job.grace_sec
+            if not floor <= timeout_sec <= MAX_BACKGROUND_SEC:
                 return {
                     "ok": False,
                     "status": job.status,
-                    "timeout_sec": job.limit_sec,
-                    "error": f"Specify a total between {job.limit_sec} and {MAX_BACKGROUND_SEC} seconds.",
+                    "timeout_sec": floor,
+                    "error": f"Specify a total between {floor} and {MAX_BACKGROUND_SEC} seconds.",
                 }
-            if timeout_sec > job.limit_sec:
+            if timeout_sec > floor:
                 if job.experiment:
                     job.experiment.extended()
-                job.events.append(f"Runtime limit extended from {job.limit_sec}s to {timeout_sec}s")
+                job.events.append(f"Runtime limit extended from {floor}s to {timeout_sec}s")
                 job.limit_sec = timeout_sec
+                job.grace_sec = 0
             return self._view(job, 0)
 
     def _view(self, job, count):
@@ -547,7 +569,8 @@ class JobManager:
             "can_extend": job.background
             and job.status == "running"
             and remaining > 0
-            and job.limit_sec < MAX_BACKGROUND_SEC,
+            and job.limit_sec + job.grace_sec < MAX_BACKGROUND_SEC,
+            **({"finish_grace_sec": job.grace_sec} if job.grace_sec else {}),
             "last_activity_ago_sec": round(now - job.last_activity, 2) if job.last_activity else None,
             "tools_used": sorted(job.tools_seen),
             "elapsed_sec": round(now - job.created, 2),
@@ -571,7 +594,12 @@ class JobManager:
         # Return at the warning threshold once, before a long poll can hide the deadline.
         with self._lock:
             delay = max(0, min(wait_sec, 300))
-            if job.status in ("queued", "running") and job.background and job.limit_sec < MAX_BACKGROUND_SEC:
+            if (
+                job.status in ("queued", "running")
+                and job.background
+                and not job.grace_granted
+                and job.limit_sec < MAX_BACKGROUND_SEC
+            ):
                 until_warning = job.remaining(time.monotonic()) - job.warning_window()
                 if until_warning > 0:
                     delay = min(delay, until_warning)

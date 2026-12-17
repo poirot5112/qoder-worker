@@ -138,3 +138,49 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(exp.snapshot()["reason"], "finish_requested")
         (exp.directory / "trials.json").write_text("[]", encoding="utf8")
         self.assertIn("warning", exp.snapshot())
+        self.assertFalse(exp.snapshot()["finish_acknowledged"])
+        self.assertFalse(exp.acknowledged())
+
+    def test_finish_acknowledgement_and_tokens(self):
+        exp = Experiment(None)
+        self.addCleanup(exp.temp.cleanup)
+        exp.request("deadline")
+        snap = exp.snapshot()
+        self.assertTrue(snap["finish_requested"])
+        self.assertFalse(snap["finish_acknowledged"])
+        self.assertFalse(budget.report(exp.directory)["finish_acknowledged"])
+        self.assertNotIn(
+            "finish_seen", json.loads((exp.directory / "trials.json").read_text(encoding="utf8"))
+        )
+        exp.extended()
+        self.assertFalse(exp.snapshot()["finish_requested"])
+        self.assertFalse(exp.snapshot()["finish_acknowledged"])
+
+        exp.request("deadline")
+        trials_path = exp.directory / "trials.json"
+        stale = json.loads(trials_path.read_text(encoding="utf8"))
+        stale.update(finish_seen=123.0, finish_token="1")
+        trials_path.write_text(json.dumps(stale), encoding="utf8")
+        self.assertFalse(exp.snapshot()["finish_acknowledged"])
+
+        cli_out = json.loads(
+            subprocess.check_output([sys.executable, "-I", budget.__file__, str(exp.directory)])
+        )
+        self.assertTrue(cli_out["stop"])
+        self.assertEqual(cli_out["reason"], "finish_requested")
+        self.assertTrue(cli_out["finish_acknowledged"])
+        self.assertTrue(exp.acknowledged())
+        self.assertTrue(exp.snapshot()["finish_acknowledged"])
+        saved = json.loads(trials_path.read_text(encoding="utf8"))
+        first_seen = saved["finish_seen"]
+        self.assertEqual(saved["finish_token"], "2")
+
+        subprocess.check_output([sys.executable, "-I", budget.__file__, str(exp.directory)])
+        self.assertEqual(json.loads(trials_path.read_text(encoding="utf8"))["finish_seen"], first_seen)
+
+        exp.extended()
+        self.assertTrue(exp.snapshot()["finish_requested"])
+        self.assertTrue(exp.snapshot()["finish_acknowledged"])
+        exp.request("host")
+        self.assertEqual(exp.snapshot()["finish_reason"], "host")
+        self.assertTrue(exp.snapshot()["finish_acknowledged"])

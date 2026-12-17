@@ -287,6 +287,106 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(output.finished)
 
+    def test_acknowledged_finish_grace_period(self):
+        import io
+        import time
+
+        from qoder_worker import budget
+        from qoder_worker.experiment import Experiment
+        from qoder_worker.jobs import MAX_BACKGROUND_SEC, Job, JobManager
+
+        def make_proc(exit_on_poll=None):
+            class FakeProc:
+                pid = 12345
+                returncode = None
+                stdout = io.StringIO('{"type":"result","result":"done"}\n')
+                stderr = io.StringIO("")
+                _polls = 0
+
+                def poll(self):
+                    self._polls += 1
+                    if exit_on_poll is not None and self._polls >= exit_on_poll:
+                        self.returncode = 0
+                    return self.returncode
+
+            return FakeProc()
+
+        def kill_fake(proc):
+            proc.returncode = -1
+
+        def make_job(limit_sec=10, ack=True, background=True):
+            exp = Experiment(None)
+            self.addCleanup(exp.temp.cleanup)
+            exp.request("host")
+            if ack:
+                budget.report(exp.directory, acknowledge=True)
+            opts = self.opts("exp", task_type="experiment", output_format="stream-json")
+            job = Job("j-grace", "fake", opts, str(self.repo), background=background, limit_sec=limit_sec)
+            job.experiment = exp
+            job.status = "running"
+            job.started = time.monotonic() - limit_sec
+            return job
+
+        mgr = JobManager(finish_grace_sec=1)
+        with patch.object(cli, "terminate_process_tree", side_effect=kill_fake):
+            # Unacknowledged finish receives no grace.
+            unacked = make_job(ack=False)
+            with patch.object(cli, "spawn_streaming_process", return_value=make_proc()):
+                _, _, expired = mgr._run_process(unacked, None)
+            self.assertTrue(expired)
+            self.assertEqual(unacked.grace_sec, 0)
+            self.assertFalse(unacked.grace_granted)
+
+            # Acknowledged finish completing during grace succeeds cleanly.
+            ok_job = make_job(ack=True)
+            with patch.object(cli, "spawn_streaming_process", return_value=make_proc(exit_on_poll=4)):
+                _, rc, expired = mgr._run_process(ok_job, None)
+            self.assertFalse(expired)
+            self.assertEqual(rc, 0)
+            self.assertEqual(ok_job.grace_sec, 1)
+            self.assertTrue(ok_job.grace_granted)
+
+            # Acknowledged finish still running past grace expires once and does not loop.
+            slow_job = make_job(ack=True)
+            with patch.object(cli, "spawn_streaming_process", return_value=make_proc()):
+                _, _, expired = mgr._run_process(slow_job, None)
+            self.assertTrue(expired)
+            self.assertEqual(slow_job.grace_sec, 1)
+
+            # At MAX_BACKGROUND_SEC hard cap, no extra grace is added.
+            capped = make_job(limit_sec=MAX_BACKGROUND_SEC, ack=True)
+            with patch.object(cli, "spawn_streaming_process", return_value=make_proc()):
+                _, _, expired = mgr._run_process(capped, None)
+            self.assertTrue(expired)
+            self.assertEqual(capped.grace_sec, 0)
+
+            # Extend during grace cannot shorten below limit+grace, absorbs grace, keeps ack.
+            ext_mgr = JobManager(finish_grace_sec=30)
+            ext_job = make_job(limit_sec=100, ack=True)
+            ext_job.started = time.monotonic() - 105
+            ext_job.grace_sec = 30
+            ext_job.grace_granted = True
+            ext_mgr._jobs[ext_job.id] = ext_job
+            self.assertFalse(ext_mgr.extend(ext_job.id, 120)["ok"])
+            raised = ext_mgr.extend(ext_job.id, 200)
+            self.assertTrue(raised["ok"], raised)
+            self.assertEqual(ext_job.limit_sec, 200)
+            self.assertEqual(ext_job.grace_sec, 0)
+            self.assertTrue(raised["experiment"]["finish_acknowledged"])
+
+            # Cancel stops immediately without waiting out the grace window.
+            cancel_mgr = JobManager(finish_grace_sec=30)
+            cancel_job = make_job(limit_sec=10, ack=True)
+            cancel_job.started = time.monotonic() - 12
+            cancel_job.grace_sec = 30
+            cancel_job.grace_granted = True
+            cancel_job.cancel.set()
+            t0 = time.monotonic()
+            with patch.object(cli, "spawn_streaming_process", return_value=make_proc()):
+                _, _, expired = cancel_mgr._run_process(cancel_job, None)
+            self.assertFalse(expired)
+            self.assertLess(time.monotonic() - t0, 1.0)
+
     def test_failed_job_stream_recovery(self):
         job = self.manager.start(self.opts("billing"))
         result = self.manager.wait_until_done(job["job_id"])
@@ -305,6 +405,7 @@ class RegressionTests(unittest.TestCase):
             self.assertTrue(signal["ok"], signal)
             self.assertEqual(signal["status"], "running")
             self.assertTrue(signal["experiment"]["finish_requested"])
+            self.assertFalse(signal["experiment"]["finish_acknowledged"])
         result = self.manager.wait_until_done(jid)
         self.assertTrue((self.repo / "final_artifact").exists(), result)
         self.assertEqual(result["status"], "completed")

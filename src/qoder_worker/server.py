@@ -419,7 +419,12 @@ async def qoder_job_extend(job_id: str, timeout_sec: int) -> dict[str, Any]:
 
 @mcp.tool(
     name="qoder_job_finish",
-    description="Ask a running experiment to finish after its current trial, preserve best artifacts and return usage. Cooperative only. Wait with qoder_job_wait. Use cancel for immediate termination.",
+    description=(
+        "Ask a running experiment to finish after its current trial, preserve best artifacts and return usage. "
+        "Cooperative only: inspect experiment.finish_acknowledged to verify the worker checked its budget helper; "
+        "an acknowledged finish gets one 30s grace window at expiry (within platform caps). "
+        "Wait with qoder_job_wait. Use cancel for immediate termination."
+    ),
     annotations=ToolAnnotations(
         read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     ),
