@@ -1,7 +1,7 @@
 {
   "name": "qoder-worker",
   "displayName": "Qoder Worker",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Delegate public web research, codebase exploration, editing, refactoring, and testing to local Qoder CLI (qoderclicn / qodercli) on demand via MCP, while keeping planning and review in your primary model.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

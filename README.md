@@ -1,4 +1,4 @@
-# qoder-worker 0.6.0
+# qoder-worker 0.7.0
 
 给 Codex 和 Antigravity 使用的本地 stdio MCP 服务与共享 Skill。你明确委派后，主模型根据任务难度决定分工，Qoder CLI 执行调研、修改或测试，主模型负责验收。默认不设每日额度上限。
 
@@ -36,10 +36,43 @@ Set-Location qoder-worker
 ### 给 MCP 调用方的说明
 
 1. 首次调用省略 `task_id`。从 `qoder_start` 的启动结果或同步结果取得它。相同目标下的实现、独立审查和追问都显式传回该值。不同目标分开编号，即使位于同一个目录。它只负责统计分组，不会恢复模型记忆、传递提示词或授予权限。复用同一执行上下文另传 `session_id`，独立审查和 web 始终用新会话。
-2. 对于多轮实验，使用 `qoder_start(mode="execution", task_type="experiment", ...)`，明确允许的改动、数据、基线、优化方向、试验次数、超时和停止条件。Qoder 在一次任务中对比候选、保存证据并报告复现方式。试验次数由提示词约束，服务限制进程超时。不要擅自提交外部评测。
+2. 对于多轮实验，使用 `qoder_start(mode="execution", task_type="experiment", ...)`，明确允许的改动、数据、基线、优化方向、试验次数、超时和停止条件。Qoder 在一次任务中对比候选、保存证据并报告复现方式。轮次由执行者配合管理，服务限制进程超时。不要擅自提交外部评测。
 3. 用 `qoder_job_wait(job_id=..., wait_sec=120, include_events=0, compact=true)` 减少短轮询。成功且报告包含摘要、测试和通过声明时，可省略重复正文。遇到失败、权限拒绝、执行警告、截断或报告不完整会保留正文。任务仍在服务内存中时可传 `compact=false` 取回正文。报告可包含 `metrics`、`artifacts`、`next_steps`，需要核对实际产物。
 4. 终态结果的 `delegation` 汇总已记录的各阶段完成次数、未完成次数、工具调用和 Credits。用 `qoder_stats(task_id=...)` 查看同一目标跨日累计及最近 20 个任务，指定 period 可以缩小范围。省略 task_id 时默认仅统计今天。缺失用量由 `unmetered` 标明。旧版任务保留在全局统计中，没有任务分组。
 5. `execution_warning` 表示没有观察到所需的命令或编辑调用。调用记录和模型自报均不能证明修改正确、测试通过或审查覆盖最新版本。主模型核对真实差异、关键指标、风险及失败原因后再交付。没有执行权限时，不能因提示缺少执行记录就扩大权限。
+
+## 自适应实验与验收
+
+- 让 Qoder 负责主要实现、基准测量、迭代修复和回归测试。可并行探索互不依赖的方案，写入目录必须分开。主模型检查实际产物，重要改动交给不同模型独立复核。没有执行授权时保持只读。
+- 多轮优化可传 `trial_policy={"direction":"min","min_trials":3,"patience":3,"min_delta":0.01}`。默认最小化，越大越好时选 `max`。默认目标为至少 3 次有意义的尝试，连续 3 次没有实质提升就建议停止。默认 `min_delta=0`，相等不算提升，多次小幅提升可累计。仍有收益时可继续第 4 轮及以后。单次验证不强行扩展。
+- `target` 达标、用户规定的 `max_trials`、时间或资源边界优先，不默认设置轮数上限。硬性次数限制也要写入实际实验脚本。插件将计分助手的命令放入实验指令，要求单个执行者在新一轮前检查，并在每轮后按顺序报告一个开发集分数。助手需要 CLI 能在本地启动插件的 Python 解释器。
+- `qoder_job_wait` 返回的 `experiment` 中可查看 completed_trials、best_trial（从 1 开始）、best_score、stop、reason 和 finish_requested。仅统计已上报的分数。计分临时目录在任务结束时清理，配置、原始数据、最佳版本与复现命令要另存在授权目录。
+- 主模型调用 `qoder_job_finish(job_id=...)` 后继续等待终态。实验进入最后 10% 时间（最多提前 120 秒）会自动发出相同的收尾请求。续时只撤回尚未处理的自动提醒。信号依赖执行者检查，长命令可能来不及响应。到期仍强制终止。用户要求立即取消时用 `qoder_job_cancel`。
+- 例子 `qoder_compare(baseline="base", scores={"base":{"s1":8,"s2":6},"v2":{"s1":5,"s2":7}}, direction="min", split="development")`。各方案必须使用完全相同的场景 ID。该例平均改善 1，但有一个场景退步。比较均值、胜平负、最差值和不利尾部（p95 字段在最大化时对应低端第 5 百分位）。配对差的 95% 正态近似区间只作描述，尤其注意小样本与相关场景。
+- 清点所有候选，包括中断任务留下的可复现实验。开发集筛选后冻结方案，再用独立保留集复测，另传 `split="holdout"`。禁止根据保留集反复调参。主模型核验关键回归与资源开销后决定是否采用。
+
+## Credits 的来源
+
+- `cli_final` 代表 CLI 终态用量，优先采用。缺少终态用量时，插件尝试从当前输出流和匹配项目、会话 UUID、运行时间的 Qoder CLI 本地记录恢复。只读取对应 JSONL 文件末尾至多 32 MiB。禁用会话持久化时跳过磁盘恢复。
+- `partial_recovered` 只汇总已观察到的计费请求，按请求 ID 去重，可能不完整。SQLite 保存用于去重的 SHA-256 摘要。用量合计已包含 `recovered_credits`，不要重复相加。分别查看 `recovered_runs`、`recovered_requests`（单次运行）和 `unmetered`。
+- `unknown` 表示证据不足，不能推定为免费。升级保留旧版记录（已有数字标为 `legacy`），不扫描或改写历史会话。账号实际扣费以服务端账单为准。
+
+## 任务时限与续时
+
+| 调用 | 普通任务 | 独立审查 | 实验 |
+| --- | --- | --- | --- |
+| qoder_ask | 300 秒 | 900 秒 | 不支持 |
+| qoder_run | 600 秒 | 900 秒 | 1200 秒 |
+| qoder_start | 1200 秒 | 1200 秒 | 2400 秒 |
+
+显式 timeout_sec 优先，MCP 同步调用范围 10–1650 秒，后台调用范围 10–3600 秒。长任务和复杂审查推荐后台运行。用户给定的时限必须遵守。基线、参数和指标按批次落盘，给最终报告预留时间。
+
+- qoder_job_wait 的 wait_sec 只决定单次等待时长，不会终止任务。后台任务进入最后 20% 时间（最多提前 180 秒）且仍可续时时，跨过预警点的长轮询会提前返回。主模型需要检查 status 和 near_timeout。
+- run_sec 为出队后的运行时长，elapsed_sec 包含排队。remaining_sec 表示剩余预算，tools_used 和 last_activity_ago_sec 反映可观察到的 CLI 工具与事件，不能证明实验正常推进。长思考阶段也可能无事件。
+- 确认进展且允许增加时间后，调用 qoder_job_extend(job_id=..., timeout_sec=1800) 把运行中后台任务的时限设为从原启动起算的 1800 秒，重复同一个值不会再增加时间。不会重启进程或更改权限。同步任务、已过期、取消或排队中的任务不可续时。
+- 达到插件时限会终止 CLI，结果含 timeout_source、original_timeout_sec、timeout_sec 和 recovery。未返回用量时尝试按请求恢复。检查产物和外部进程后再继续，不要重复执行有副作用的步骤。
+
+Windows 在启动 CLI 时尽早绑定独立作业对象。强制取消和超时会终止组内进程，正常完成时保留主动启动的服务。系统禁止绑定时退回进程树终止。termination_confirmed 只确认 CLI 已退出，远程任务和外部服务仍需核对。
 
 ## 主模型自动选择模式
 
@@ -86,7 +119,7 @@ web 仍需合法的绝对 cwd 供范围校验和任务归属统计。CLI 从临�
 .\.venv\Scripts\python.exe -m qoder_worker.installer doctor
 ```
 
-可传 `-DefaultModel Auto`、`-CliBin "C:\path\to\qoderclicn.exe"`、`-ToolTimeoutSec 1800`、`-SkipCodex` 或 `-SkipAntigravity`。更新时保留已有环境变量、启用状态和未显式覆盖的超时。安装目录需保留。更新后重新加载 MCP 或重启相应客户端，在新会话确认 qoder_start 的参数包含 task_id。
+可传 `-DefaultModel Auto`、`-CliBin "C:\path\to\qoderclicn.exe"`、`-ToolTimeoutSec 1800`、`-SkipCodex` 或 `-SkipAntigravity`。更新时保留已有环境变量、启用状态和未显式覆盖的超时。安装目录需保留。更新后重新加载 MCP 或重启相应客户端，在新会话确认工具列表中有 qoder_job_finish 和 qoder_compare。
 
 - Codex 使用 `~/.codex/config.toml` 中的 `[mcp_servers.qoder_worker]` 和 `~/.codex/skills/qoder-worker/SKILL.md`。首次更改已有配置时创建 `config.toml.qoder-worker.bak`。
 - Antigravity 使用 `~/.gemini/config/plugins/qoder-worker/`，不会改主配置文件。
@@ -102,6 +135,9 @@ web 仍需合法的绝对 cwd 供范围校验和任务归属统计。CLI 从临�
 | qoder_run | 同步执行，默认 auto，可指定只读模式。客户端发送取消通知时终止对应任务 |
 | qoder_start | 后台任务，返回 job_id。支持四种模式和执行任务独立 worktree |
 | qoder_job_wait | 不传 ID 列出当前服务任务，传 ID 等待或查历史。wait_sec=0 立即返回 |
+| qoder_compare | 本地按相同场景比较基线和候选，不调用 CLI |
+| qoder_job_finish | 请求运行中的实验保留结果并正常结束 |
+| qoder_job_extend | 到期前提高运行中后台任务的总时限，最长 3600 秒 |
 | qoder_job_cancel | 请求停止任务，检查 status 和 termination_confirmed。不会撤销已完成的修改 |
 | qoder_stats | 按本地日历 today、week、month、all 查询，可传 cwd 和 task_id。统计各项目、模型、完成率、平均耗时、重试、超时和已报告 Credits |
 

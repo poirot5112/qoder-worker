@@ -12,8 +12,9 @@ from mcp.types import ToolAnnotations
 
 from . import __version__
 from .cli_backend import RunOptions, get_cli_status
+from .comparison import compare_candidates
 from .history import stats
-from .jobs import JobManager
+from .jobs import MAX_BACKGROUND_SEC, JobManager
 from .routing import Mode, ResearchMode, TaskType
 
 PermissionMode = Literal["default", "accept_edits", "bypass_permissions", "dont_ask", "auto"]
@@ -30,6 +31,11 @@ SERVER_INSTRUCTIONS = (
     "For substantial authorized work, give Qoder the main implementation, testing, fixes and parameter sweeps. "
     "Do not stop at read-only research or duplicate the entire investigation. "
     "Use qoder_start(mode='execution', task_type='experiment') for bounded iterative trials. "
+    "Delegate substantive implementation, distinct candidate trials, tests and independent review. Verify outputs. "
+    "Do not impose arbitrary trial caps. Preserve improving runs, compare all artifacts with qoder_compare, "
+    "use qoder_job_finish then wait for normal completion instead of cancelling productive experiments. "
+    "Prefer background jobs for reviews or experiments. Omit timeout_sec unless a real limit applies. "
+    "Before a progressing job expires, check scope and use qoder_job_extend if permitted. Never override user time limits. "
     "Keep the task_id returned by the first call across stages and follow-ups. Check delegation and report usage. "
     "Once invoked, follow the `qoder-worker` skill: treat the user's text as a normal request and "
     "automatically classify, pick tool (`qoder_ask`/`qoder_run`/`qoder_start`) and model "
@@ -52,6 +58,18 @@ mcp = MCPServer(
 
 jobs = JobManager()
 atexit.register(jobs.shutdown)
+
+
+def _timeout(value: int | None, task: TaskType | None, *, background=False, ask=False):
+    if value is None:
+        if background:
+            return 2400 if task == "experiment" else 1200
+        if task == "review":
+            return 900
+        if task == "experiment":
+            return 1200
+        return 300 if ask else 600
+    return max(10, min(value, MAX_BACKGROUND_SEC if background else 1650))
 
 
 async def _run_and_wait(opts: RunOptions) -> dict[str, Any]:
@@ -126,6 +144,7 @@ async def qoder_status(
         "hybrid for project plus web, local (default) for project only. No shell or edits. "
         "WebSearch and WebFetch are built in and need no MCP. "
         "Research alone will not implement changes. Use qoder_start for authorized execution. "
+        "For large reviews use qoder_start instead. Synchronous review defaults to 900s. "
         "Use task_type='review' for an independent review without a previous session. "
         "For explicit delegation or its follow-ups. Omit task_id for a new goal, reuse it across stages. "
         "task_id only groups jobs and never resumes sessions or grants permissions."
@@ -147,7 +166,7 @@ async def qoder_ask(
     add_dirs: list[str] | None = None,
     attachments: list[str] | None = None,
     disable_mcp: bool = True,
-    timeout_sec: int = 300,
+    timeout_sec: int | None = None,
     max_response_chars: int = 16_000,
     mode: ResearchMode | None = None,
     task_id: str | None = None,
@@ -174,7 +193,7 @@ async def qoder_ask(
         add_dirs=add_dirs or [],
         attachments=attachments or [],
         disable_mcp=disable_mcp,
-        timeout_sec=max(10, min(timeout_sec, 1650)),
+        timeout_sec=_timeout(timeout_sec, task_type, ask=True),
         include_git_summary=False,
         max_response_chars=max(2000, min(max_response_chars, 100_000)),
     )
@@ -216,10 +235,11 @@ async def qoder_run(
     disallowed_tools: str | None = None,
     disable_mcp: bool = True,
     max_output_tokens: str | None = None,
-    timeout_sec: int = 600,
+    timeout_sec: int | None = None,
     include_git_summary: bool = True,
     max_response_chars: int = 20_000,
     mode: Mode | None = None,
+    trial_policy: dict[str, Any] | None = None,
     task_id: str | None = None,
 ) -> dict[str, Any]:
     blocked = _recursion_guard()
@@ -231,6 +251,7 @@ async def qoder_run(
         task_id=task_id,
         cwd=cwd,
         read_only=False,
+        trial_policy=trial_policy,
         model=model,
         task_type=task_type,
         model_fallback=model_fallback,
@@ -250,7 +271,7 @@ async def qoder_run(
         disallowed_tools=disallowed_tools,
         disable_mcp=disable_mcp,
         max_output_tokens=max_output_tokens,
-        timeout_sec=max(10, min(timeout_sec, 1650)),
+        timeout_sec=_timeout(timeout_sec, task_type),
         include_git_summary=include_git_summary,
         max_response_chars=max(2000, min(max_response_chars, 100_000)),
     )
@@ -265,6 +286,9 @@ async def qoder_run(
         "Choose mode=local (project), web (public web only), hybrid (both) for read-only research, "
         "or execution for edits and tests (default unless read_only or review). "
         "For iterative benchmarks, pass task_type='experiment' with baseline, metrics, limits and stop criteria. "
+        "trial_policy for experiments: direction min/max, min_trials=3, patience=3, min_delta=0, optional target "
+        "and max_trials only for explicit limits. No automatic hard trial cutoff. "
+        "Omit timeout_sec unless constrained: experiment defaults to 2400s, other jobs 1200s. "
         "Use qoder_job_wait with wait_sec=60 to 180 and include_events=0 for long runs. "
         "For explicit delegation or its follow-ups. Omit task_id for a new goal, reuse it across stages. "
         "task_id only groups jobs and never resumes sessions or grants permissions."
@@ -294,10 +318,11 @@ async def qoder_start(
     disallowed_tools: str | None = None,
     disable_mcp: bool = True,
     max_output_tokens: str | None = None,
-    timeout_sec: int = 1200,
+    timeout_sec: int | None = None,
     include_git_summary: bool = True,
     max_response_chars: int = 20_000,
     mode: Mode | None = None,
+    trial_policy: dict[str, Any] | None = None,
     task_id: str | None = None,
 ) -> dict[str, Any]:
     blocked = _recursion_guard()
@@ -309,6 +334,7 @@ async def qoder_start(
         task_id=task_id,
         cwd=cwd,
         read_only=read_only,
+        trial_policy=trial_policy,
         model=model,
         task_type=task_type,
         model_fallback=model_fallback,
@@ -328,7 +354,7 @@ async def qoder_start(
         disallowed_tools=disallowed_tools,
         disable_mcp=disable_mcp,
         max_output_tokens=max_output_tokens,
-        timeout_sec=max(10, min(timeout_sec, 3600)),
+        timeout_sec=_timeout(timeout_sec, task_type, background=True),
         include_git_summary=include_git_summary,
         max_response_chars=max(2000, min(max_response_chars, 100_000)),
     )
@@ -340,6 +366,7 @@ async def qoder_start(
     description=(
         "Wait up to `wait_sec` (0 to poll immediately) for a background Qoder job from `qoder_start`, "
         "returning live progress events or the final result and `git` summary. "
+        "Wait expiry is a poll, not a job timeout. Check remaining_sec and near_timeout even with zero events. "
         "Set compact=true to omit duplicate prose for successful structured reports. "
         "Repeat with compact=false for the full answer. Omit job_id to list recent background jobs."
     ),
@@ -373,6 +400,46 @@ async def qoder_job_wait(
         result.pop("response")
         result["response_omitted"] = True
     return result
+
+
+@mcp.tool(
+    name="qoder_job_extend",
+    description=(
+        "Raise a running qoder_start job's total runtime limit from its original start, up to 3600 seconds. "
+        "Use only when progress warrants it and the user has not imposed a shorter limit. "
+        "Does not restart a process, grant permissions or change polling. Pass the new total, not extra seconds."
+    ),
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
+)
+async def qoder_job_extend(job_id: str, timeout_sec: int) -> dict[str, Any]:
+    return _recursion_guard() or jobs.extend(job_id, timeout_sec)
+
+
+@mcp.tool(
+    name="qoder_job_finish",
+    description="Ask a running experiment to finish after its current trial, preserve best artifacts and return usage. Cooperative only. Wait with qoder_job_wait. Use cancel for immediate termination.",
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
+)
+async def qoder_job_finish(job_id: str) -> dict[str, Any]:
+    return _recursion_guard() or jobs.request_finish(job_id)
+
+
+@mcp.tool(
+    name="qoder_compare",
+    description="Locally compare baseline and all candidates on identical scenarios. scores maps candidate names to scenario ID to numeric score. Use separate calls for development and untouched holdout.",
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+)
+async def qoder_compare(
+    baseline: str,
+    scores: dict[str, dict[str, Any]],
+    direction: Literal["min", "max"] = "min",
+    split: Literal["development", "holdout"] = "development",
+) -> dict[str, Any]:
+    return compare_candidates(baseline, scores, direction, split)
 
 
 @mcp.tool(

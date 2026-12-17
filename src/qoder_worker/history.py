@@ -33,13 +33,35 @@ def _connect():
         run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, stage TEXT, mode TEXT, task_type TEXT,
         selected_model TEXT, edit_seen INTEGER, command_seen INTEGER, reported TEXT)""")
     conn.execute("CREATE INDEX IF NOT EXISTS delegation_task ON delegation_runs(task_id)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS billing (
+        billing_id TEXT PRIMARY KEY, credit_source TEXT, recovered_requests INTEGER)""")
+    conn.execute("CREATE TABLE IF NOT EXISTS observed_requests (digest TEXT PRIMARY KEY, owner TEXT)")
     return conn
 
 
-def record_run(result, project, model, retries):
+def record_run(result, project, model, retries, *, meter=None):
     now = datetime.now()
     with closing(_connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if meter is not None:
+            # Serialize claims so replayed stream events and overlapping recovery windows
+            # cannot charge the same request twice in partial totals.
+            for digest in list(meter.requests):
+                if meter.requests[digest] is None:
+                    continue
+                owner = db.execute("SELECT owner FROM observed_requests WHERE digest=?", (digest,)).fetchone()
+                if owner is None:
+                    db.execute("INSERT INTO observed_requests VALUES(?,?)", (digest, result["job_id"]))
+                elif owner[0] != result["job_id"]:
+                    del meter.requests[digest]
+            if result.get("credit_source") == "partial_recovered":
+                result.pop("credits", None)
+                result.pop("recovered_requests", None)
+                meter.apply(result)
+        db.execute(
+            "INSERT OR REPLACE INTO billing VALUES(?,?,?)",
+            (result["job_id"], result.get("credit_source"), result.get("recovered_requests")),
+        )
         db.execute(
             "INSERT OR REPLACE INTO runs VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
@@ -80,8 +102,8 @@ def record_run(result, project, model, retries):
             )
 
 
-JOIN = " FROM runs LEFT JOIN delegation_runs ON run_id=id "
-FIELDS = "task_id, stage, mode, task_type, selected_model, edit_seen, command_seen, reported"
+JOIN = " FROM runs LEFT JOIN delegation_runs ON run_id=id LEFT JOIN billing ON billing_id=id "
+FIELDS = "task_id, stage, mode, task_type, selected_model, edit_seen, command_seen, reported, coalesce(credit_source,case when credits is null then 'unknown' else 'legacy' end) credit_source, recovered_requests"
 
 
 def previous(job_id):
@@ -97,7 +119,7 @@ def previous(job_id):
 def _coverage(db, where, params):
     # Counts are activity signals only. They cannot certify test outcomes or a valid review.
     rows = db.execute(
-        "SELECT stage, status, edit_seen, command_seen, reported, credits"
+        "SELECT stage, status, edit_seen, command_seen, reported, credits, credit_source"
         + JOIN
         + where
         + " ORDER BY runs.rowid",
@@ -116,6 +138,8 @@ def _coverage(db, where, params):
         "reported_failed": 0,
         "credits": 0.0,
         "unmetered": 0,
+        "recovered_runs": 0,
+        "recovered_credits": 0.0,
     }
     review_since_execution = False
     latest_verification = None
@@ -124,6 +148,9 @@ def _coverage(db, where, params):
             data["unmetered"] += 1
         else:
             data["credits"] += r["credits"]
+            if r["credit_source"] == "partial_recovered":
+                data["recovered_runs"] += 1
+                data["recovered_credits"] += r["credits"]
         if r["stage"] in ("execution", "experiment"):
             review_since_execution = False
         if r["status"] != "completed":
@@ -140,6 +167,7 @@ def _coverage(db, where, params):
                 data["execution_with_activity"] += 1
         if r["reported"] in ("passed", "failed"):
             data["reported_" + r["reported"]] += 1
+    data["recovered_credits"] = round(data["recovered_credits"], 4)
     data["credits"] = round(data["credits"], 4)
     if not (data["execution"] or data["experiment"]):
         data["guidance"] = (
@@ -199,6 +227,9 @@ def stats(period=None, project=None, task_id=None):
                 (key + ", " if key else "")
                 + """
                 count(*) runs, count(credits) metered_runs, round(coalesce(sum(credits),0),4) credits,
+                count(*)-count(credits) unmetered,
+                count(case when credit_source='partial_recovered' then 1 end) recovered_runs,
+                round(coalesce(sum(case when credit_source='partial_recovered' then credits end),0),4) recovered_credits,
                 round(avg(duration),2) avg_seconds, coalesce(sum(retries),0) model_retries,
                 count(case when status='completed' then 1 end) completed,
                 count(case when status='cancelled' then 1 end) cancelled,

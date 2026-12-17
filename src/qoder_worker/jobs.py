@@ -5,17 +5,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
 from . import cli_backend as cli
+from .experiment import Experiment
 from .git_review import capture_git_snapshot, create_worktree, review_worktree
 from .history import previous, record_run, setting, stats, task_coverage
+from .metering import Meter
 from .routing import route
 
 MAX_RETAINED_JOBS = 50
+MAX_BACKGROUND_SEC = 3600
 MAX_LINE = 2_000_000
 MAX_STDERR = 64_000
 
@@ -39,6 +43,20 @@ class Job:
     pid: int | None = None
     retries: int = 0
     requested_model: str | None = None
+    background: bool = False
+    limit_sec: int = 0
+    last_activity: float | None = None
+    meter: Meter = field(default_factory=Meter)
+    experiment: Experiment | None = None
+    tools_seen: set[str] = field(default_factory=set)
+
+    def remaining(self, now):
+        if self.started is None:
+            return self.limit_sec
+        return max(0.0, self.limit_sec - (now - self.started))
+
+    def warning_window(self):
+        return min(180, self.limit_sec * 0.20)
 
 
 class Output:
@@ -103,6 +121,7 @@ class Output:
                 if not isinstance(item, dict):
                     continue
                 cli._apply_json_object(item, self.state)
+                self.job.meter.observe(item)
                 self.observe_tools(item)
                 if item.get("type") == "result" or "result" in item:
                     self.finished = True
@@ -110,6 +129,16 @@ class Output:
                     self.activity = True
                 summary = cli.summarize_stream_event(item)
                 with self.lock:
+                    if item.get("type") in (
+                        "assistant",
+                        "user",
+                        "tool_use",
+                        "tool_result",
+                        "result",
+                        "stream_event",
+                    ):
+                        self.job.last_activity = time.monotonic()
+                        self.job.tools_seen.update(self.tools_used)
                     self.job.session_id = self.state["session_id"] or self.job.session_id
                     self.job.model = self.state["model"] or self.job.model
                     if summary:
@@ -155,7 +184,9 @@ class JobManager:
         opts = route(opts)
         opts = replace(
             opts,
-            output_format="stream-json" if stream or opts.mode != "local" else "json",
+            output_format="stream-json"
+            if stream or opts.mode != "local" or opts.task_type == "review"
+            else "json",
             cwd=cli.validate_cwd(opts.cwd),
             timeout_sec=max(5, int(opts.timeout_sec)),
         )
@@ -167,6 +198,8 @@ class JobManager:
             session_id=opts.session_id,
             model=opts.model,
             requested_model=opts.model,
+            background=stream,
+            limit_sec=opts.timeout_sec,
         )
         with self._lock:
             if self._closed or len(self._queue) >= MAX_RETAINED_JOBS:
@@ -193,6 +226,11 @@ class JobManager:
             self._queue.remove(job)
             if not job.opts.read_only and not job.opts.worktree:
                 self._writing.add(os.path.normcase(job.project))
+            if job.opts.task_type == "experiment":
+                try:
+                    job.experiment = Experiment(job.opts.trial_policy)
+                except OSError as exc:
+                    job.events.append(f"Experiment helper unavailable: {type(exc).__name__}")
             job.status = "running"
             job.started = time.monotonic()
             self._active += 1
@@ -201,6 +239,8 @@ class JobManager:
     def _worker(self, job):
         isolated = bool(job.opts.worktree)
         try:
+            if job.opts.task_type == "experiment" and not job.experiment:
+                raise RuntimeError("Cannot initialize experiment control directory")
             result = self._execute(job)
         except Exception as exc:  # noqa: BLE001 - thread boundary must always signal waiters
             result = {"ok": False, "status": "failed", "error": cli.redact(str(exc))[:1200]}
@@ -214,6 +254,8 @@ class JobManager:
             read_only=job.opts.read_only,
             mode=job.opts.mode,
             permission_mode=job.opts.permission_mode,
+            timeout_sec=job.limit_sec,
+            original_timeout_sec=job.opts.timeout_sec,
             duration_sec=round(time.monotonic() - job.started, 2),
             model_retries=job.retries,
             requested_model=job.requested_model,
@@ -221,6 +263,22 @@ class JobManager:
             task_type=job.opts.task_type,
             reasoning_effort=job.opts.reasoning_effort,
         )
+        if job.experiment:
+            result["experiment"] = job.experiment.snapshot()
+            try:
+                job.experiment.temp.cleanup()
+            except OSError:
+                result["cleanup_warning"] = "Could not remove experiment control files."
+        if result["status"] == "timed_out":
+            result["timeout_source"] = "worker_runtime_limit"
+            result["recovery"] = (
+                "Narrow the review to the relevant files and use a fresh background job."
+                if job.opts.task_type == "review"
+                else "Inspect existing files, checkpoints and processes before resuming. Do not blindly repeat writes."
+            )
+            result["last_activity_ago_sec"] = (
+                round(time.monotonic() - job.last_activity, 2) if job.last_activity else None
+            )
         if job.worktree:
             result["worktree"] = {**job.worktree, **review_worktree(job.worktree, result.get("git", {}))}
         self._record(job, result)
@@ -234,7 +292,9 @@ class JobManager:
     @staticmethod
     def _record(job, result):
         try:
-            record_run(result, job.project, job.model, job.retries)
+            job.meter.apply(result)
+            record_run(result, job.project, job.model, job.retries, meter=job.meter)
+            job.meter.requests.clear()
             result["delegation"] = task_coverage(job.opts.task_id)
         except Exception as exc:  # noqa: BLE001 - preserve the task result on telemetry failure
             result["history_error"] = str(exc)
@@ -265,14 +325,26 @@ class JobManager:
         while True:
             if job.cancel.is_set():
                 return {"ok": False, "status": "cancelled"}
-            if time.monotonic() - job.started >= opts.timeout_sec:
-                return {"ok": False, "status": "timed_out"}
-            prepared = cli.build_command(job.binary, opts)
+            with self._lock:
+                if job.remaining(time.monotonic()) <= 0:
+                    return {"ok": False, "status": "timed_out"}
+            command_opts = opts
+            if job.experiment:
+                command_opts = replace(
+                    opts,
+                    append_system_prompt=(opts.append_system_prompt or "")
+                    + "\n"
+                    + job.experiment.instructions(),
+                )
+            prepared = cli.build_command(job.binary, command_opts)
             try:
                 if job.cancel.is_set():
                     return {"ok": False, "status": "cancelled"}
+                started = time.time()
                 output, rc, timed_out = self._run_process(job, prepared)
                 parsed = output.parse()
+                if parsed.credits is None and not opts.no_session_persistence and not output.pipe_open:
+                    job.meter.recover_session(prepared.cwd, parsed.session_id, started, time.time())
                 reason = output.stderr + "\n" + parsed.text
                 if (
                     rc
@@ -307,7 +379,7 @@ class JobManager:
                     job.status = "finalizing"
                 stderr = output.stderr
                 if timed_out:
-                    stderr += f"\nTimed out after {opts.timeout_sec}s."
+                    stderr += f"\nTimed out after {job.limit_sec}s."
                 result = cli.finish_parsed(
                     parsed=parsed,
                     run_id=job.id,
@@ -349,7 +421,10 @@ class JobManager:
 
     def _run_process(self, job, prepared):
         output = Output(job, self._lock)
+        if os.name == "nt":
+            from . import windows_job
         proc = cli.spawn_streaming_process(job.binary, prepared)
+        group = windows_job.attach(proc) if os.name == "nt" else None
         job.pid = proc.pid
         readers = []
         expired = False
@@ -361,10 +436,29 @@ class JobManager:
             while proc.poll() is None:
                 if job.cancel.wait(0.1):
                     break
-                if time.monotonic() - job.started >= job.opts.timeout_sec:
-                    expired = True
-                    break
+                with self._lock:
+                    left = job.remaining(time.monotonic())
+                    if (
+                        job.experiment
+                        and not job.experiment.reason
+                        and 0 < left <= min(120, job.limit_sec * 0.10)
+                    ):
+                        try:
+                            job.experiment.request("deadline")
+                            job.events.append("Requested experiment wrap-up before deadline")
+                        except OSError:
+                            job.experiment.reason = "signal_failed"
+                    if left <= 0:
+                        expired = proc.poll() is None
+                        break
         finally:
+            if group:
+                killed = windows_job.release(group, expired or job.cancel.is_set() or proc.poll() is None)
+                if killed:
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
             if proc.poll() is None:
                 cli.terminate_process_tree(proc)
             for thread in readers:
@@ -378,10 +472,59 @@ class JobManager:
             job.pid = None
         return output, proc.returncode, expired
 
+    def request_finish(self, job_id):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job.status != "running" or not job.experiment or job.cancel.is_set():
+                return {
+                    "ok": False,
+                    "status": job.status if job else "not_found",
+                    "error": "Wait for a running experiment before requesting wrap-up.",
+                }
+            try:
+                if job.experiment.reason != "host":
+                    job.experiment.request("host")
+                    job.events.append("Requested cooperative wrap-up. Await CLI result.")
+            except OSError:
+                return {"ok": False, "status": job.status, "error": "Finish signal unavailable"}
+            return self._view(job, 0)
+
+    def extend(self, job_id, timeout_sec):
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return {"ok": False, "status": "not_found", "error": "Unknown job_id"}
+            if (
+                not job.background
+                or job.status != "running"
+                or job.cancel.is_set()
+                or not job.remaining(time.monotonic())
+            ):
+                return {
+                    "ok": False,
+                    "status": job.status,
+                    "error": "Only active, unexpired background jobs can be extended.",
+                }
+            if not job.limit_sec <= timeout_sec <= MAX_BACKGROUND_SEC:
+                return {
+                    "ok": False,
+                    "status": job.status,
+                    "timeout_sec": job.limit_sec,
+                    "error": f"Specify a total between {job.limit_sec} and {MAX_BACKGROUND_SEC} seconds.",
+                }
+            if timeout_sec > job.limit_sec:
+                if job.experiment:
+                    job.experiment.extended()
+                job.events.append(f"Runtime limit extended from {job.limit_sec}s to {timeout_sec}s")
+                job.limit_sec = timeout_sec
+            return self._view(job, 0)
+
     def _view(self, job, count):
         events = list(job.events)[-count:] if count > 0 else []
         if job.done.is_set():
             return dict(job.result, recent_events=events)
+        now = time.monotonic()
+        remaining = job.remaining(now)
         return {
             "ok": True,
             "job_id": job.id,
@@ -397,8 +540,23 @@ class JobManager:
             "task_type": job.opts.task_type,
             "reasoning_effort": job.opts.reasoning_effort,
             "session_id": job.session_id,
-            "timeout_sec": job.opts.timeout_sec,
-            "elapsed_sec": round(time.monotonic() - job.created, 2),
+            "timeout_sec": job.limit_sec,
+            "original_timeout_sec": job.opts.timeout_sec,
+            "remaining_sec": round(remaining, 2),
+            "near_timeout": job.status == "running" and remaining <= job.warning_window(),
+            "can_extend": job.background
+            and job.status == "running"
+            and remaining > 0
+            and job.limit_sec < MAX_BACKGROUND_SEC,
+            "last_activity_ago_sec": round(now - job.last_activity, 2) if job.last_activity else None,
+            "tools_used": sorted(job.tools_seen),
+            "elapsed_sec": round(now - job.created, 2),
+            "run_sec": round(now - job.started, 2) if job.started is not None else 0,
+            **(
+                {"experiment": job.experiment.snapshot()}
+                if job.experiment and job.status == "running"
+                else {}
+            ),
             "recent_events": events,
             "worktree": job.worktree,
         }
@@ -410,7 +568,14 @@ class JobManager:
             job = self._jobs.get(job_id)
         if not job:
             return previous(job_id) or {"ok": False, "status": "not_found", "error": "Unknown job_id"}
-        job.done.wait(max(0, min(wait_sec, 300)))
+        # Return at the warning threshold once, before a long poll can hide the deadline.
+        with self._lock:
+            delay = max(0, min(wait_sec, 300))
+            if job.status in ("queued", "running") and job.background and job.limit_sec < MAX_BACKGROUND_SEC:
+                until_warning = job.remaining(time.monotonic()) - job.warning_window()
+                if until_warning > 0:
+                    delay = min(delay, until_warning)
+        job.done.wait(delay)
         with self._lock:
             return self._view(job, include_events)
 
@@ -480,6 +645,11 @@ class JobManager:
                 "ok": job.done.is_set() and job.pid is None,
                 "job_id": job_id,
                 "status": job.status,
+                **{
+                    k: job.result[k]
+                    for k in ("credits", "credit_source", "recovered_requests", "experiment")
+                    if job.result and k in job.result
+                },
                 "termination_confirmed": job.done.is_set() and job.pid is None,
             }
 

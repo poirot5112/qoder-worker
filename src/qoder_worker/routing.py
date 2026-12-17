@@ -84,6 +84,15 @@ def route(opts):
         raise ValueError(
             "Research modes use built-in tools only. Omit agent and allowed_tools, keep disable_mcp=true."
         )
+    if opts.trial_policy is not None:
+        if task != "experiment":
+            raise ValueError("trial_policy requires task_type=experiment")
+        from .budget import decide_trials
+
+        try:
+            decide_trials([], **opts.trial_policy)
+        except TypeError as exc:
+            raise ValueError(f"Invalid trial_policy: {exc}") from exc
     return replace(
         opts,
         model=model,

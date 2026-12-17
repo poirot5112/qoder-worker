@@ -290,6 +290,9 @@ class FakeCliExecutionTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["status"], "timed_out")
         self.assertIn("Timed out", res.get("stderr", ""))
+        self.assertEqual(res["timeout_source"], "worker_runtime_limit")
+        self.assertEqual(res["timeout_sec"], 5)
+        self.assertIn("recovery", res)
 
 
 class InstallerTests(unittest.TestCase):
@@ -371,7 +374,10 @@ class McpStdioSmokeTests(unittest.TestCase):
             names,
             [
                 "qoder_ask",
+                "qoder_compare",
                 "qoder_job_cancel",
+                "qoder_job_extend",
+                "qoder_job_finish",
                 "qoder_job_wait",
                 "qoder_run",
                 "qoder_start",

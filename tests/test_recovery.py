@@ -1,0 +1,140 @@
+"""Offline tests with synthetic CLI records and isolated history."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from qoder_worker import budget, history
+from qoder_worker.cli_backend import RunOptions, parse_cli_output
+from qoder_worker.experiment import Experiment
+from qoder_worker.metering import Meter
+from qoder_worker.routing import route
+
+
+def request(rid="billable-a", amount=1.5, billable=True, **meta):
+    usage = {"request_id": rid, "credits": amount, "billable": billable}
+    return dict(type="assistant", message={"usage": usage}, **meta)
+
+
+class MeterTests(unittest.TestCase):
+    def test_cli_result_only(self):
+        for amount in (True, -1, "0", None):
+            stream = (
+                json.dumps({"type": "assistant", "credits": 2})
+                + "\n"
+                + json.dumps({"type": "result", "result": "ok", "credits": amount})
+            )
+            self.assertIsNone(parse_cli_output(stream, "").credits)
+        meter = Meter()
+        meter.observe(request())
+        result = {"credits": 0.0}
+        meter.apply(result)
+        self.assertEqual(result, {"credits": 0.0, "credit_source": "cli_final"})
+
+    def test_bad_records(self):
+        meter = Meter()
+        for event in [
+            request(),
+            request(amount=2),
+            request(),
+            request("b", billable=False),
+            request(""),
+            request(" ", 0),
+            request("c", True),
+            request("d", -1),
+            request("e", float("inf")),
+            request("f", float("nan")),
+        ]:
+            meter.observe(event)
+        result = {}
+        meter.apply(result)
+        self.assertEqual(result, {"credit_source": "unknown"})
+
+    def test_resume_window_and_stream_dedup(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+            sid = "11111111-2222-3333-4444-555555555555"
+            path = Path(td) / ".qoder-cn" / "projects" / "a-b" / (sid + ".jsonl")
+            path.parent.mkdir(parents=True)
+            meta = {"cwd": "a b", "sessionId": sid, "timestamp": "1970-01-01T00:00:20Z"}
+            events = [request(**meta), request("extra", 2.5, **meta)]
+            for k, v in [
+                ("cwd", "x"),
+                ("sessionId", "y"),
+                ("timestamp", "1970-01-01T00:00:10Z"),
+                ("timestamp", "1970-01-01T00:00:30Z"),
+                ("timestamp", "1970-01-01T00:00:20"),
+            ]:
+                events.append(request(k, **{**meta, k: v}))
+            path.write_text("\n".join(map(json.dumps, events)) + "\n{bad", encoding="utf8")
+            meter = Meter()
+            meter.observe(request())
+            meter.recover_session("a b", "../" + sid, 15, 25)
+            self.assertEqual(len(meter.requests), 1)
+            meter.recover_session("a b", sid, 15, 25)
+            result = {}
+            meter.apply(result)
+            self.assertEqual(
+                result, {"credits": 4.0, "credit_source": "partial_recovered", "recovered_requests": 2}
+            )
+
+    def test_cross_job_dedup_and_history(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(history, "worker_home", return_value=Path(td)):
+            task = "task-" + "1" * 32
+            for jid, status in enumerate(["cancelled", "timed_out", "failed"]):
+                meter = Meter()
+                meter.observe(request())
+                if jid == 1:
+                    meter.observe(request("next", 2))
+                result = {
+                    "task_id": task,
+                    "job_id": str(jid),
+                    "status": status,
+                    "duration_sec": 12,
+                    "mode": "execution",
+                }
+                meter.apply(result)
+                history.record_run(result, "project", "M", 0, meter=meter)
+            info = history.stats(task_id=task)
+            for data in [info, info["delegation"], info["by_project"][0], info["by_model"][0]]:
+                self.assertEqual(
+                    (data["recovered_runs"], data["unmetered"], data["credits"], data["recovered_credits"]),
+                    (2, 1, 3.5, 3.5),
+                )
+            self.assertEqual(history.previous("0")["credit_source"], "partial_recovered")
+            self.assertEqual(history.previous("2")["credit_source"], "unknown")
+            self.assertNotIn(b"billable-a", (Path(td) / "history.sqlite3").read_bytes())
+
+
+class ControllerTests(unittest.TestCase):
+    def test_policy_validation(self):
+        for params in [
+            {"trial_policy": {}},
+            {"task_type": "experiment", "trial_policy": {"typo": 0}},
+            {"task_type": "experiment", "trial_policy": {"max_trials": 0}},
+        ]:
+            with self.assertRaises(ValueError):
+                route(RunOptions("task", os.getcwd(), **params))
+
+    def test_helper_and_signals(self):
+        exp = Experiment({"direction": "max"})
+        self.addCleanup(exp.temp.cleanup)
+        for i in range(1, 5):
+            result = json.loads(
+                subprocess.check_output([sys.executable, "-I", budget.__file__, str(exp.directory), str(i)])
+            )
+            self.assertFalse(result["stop"])
+        self.assertEqual(exp.snapshot()["best_trial"], 4)
+        exp.request("deadline")
+        self.assertTrue(exp.snapshot()["stop"])
+        exp.extended()
+        self.assertFalse(exp.snapshot()["stop"])
+        exp.request("host")
+        exp.extended()
+        self.assertEqual(exp.snapshot()["reason"], "finish_requested")
+        (exp.directory / "trials.json").write_text("[]", encoding="utf8")
+        self.assertIn("warning", exp.snapshot())

@@ -21,6 +21,7 @@ from .git_review import (
 )
 from .history import setting
 from .history import worker_home as get_worker_home
+from .metering import valid_amount
 from .routing import TASK_MODELS, Mode, TaskType, default_model, route
 
 PERMISSION_MODES = (
@@ -74,7 +75,7 @@ EXECUTION_SYSTEM_APPEND = (
     "Own the requested implementation end to end. Inspect relevant code, implement authorized changes, "
     "run relevant checks, diagnose failures and iterate within scope. Respect explicit restrictions. "
     "Return concise evidence and artifact paths instead of raw logs. Unless the task specifies an exact response, end with "
-    "a JSON object inside <worker_report>...</worker_report> using fields summary (string), "
+    "a JSON object inside <worker_report>...</worker_report> (no nested XML tags) using fields summary (string), "
     "tests (array of command and outcome strings), risks (array of strings), "
     "needs_review (array of file:line strings), and verification (passed, failed or not_run). "
     "Include artifacts, metrics, and next_steps as arrays of short strings when relevant. "
@@ -403,6 +404,7 @@ class RunOptions:
     task_type: TaskType | None = None
     mode: Mode | None = None
     task_id: str | None = None
+    trial_policy: dict[str, Any] | None = None
 
 
 @dataclass
@@ -535,6 +537,8 @@ def build_command(binary: str, opts: RunOptions) -> PreparedCommand:
         sys_parts = [EXECUTION_SYSTEM_APPEND, WEB_PRIVACY]
     if opts.task_type == "experiment":
         sys_parts.append(
+            "Save a reproducible baseline and intermediate scores after each trial in the authorized output area. "
+            "Avoid broad searches. Bound slow commands, leave time to validate and summarize the best result. "
             "Run the experiment within the supplied bounds. Establish a reproducible baseline, compare candidates "
             "under identical conditions and validate the best on held-out data where possible. "
             "Respect the specified trial/time limits. Stop on the target, a blocker or diminishing returns. "
@@ -543,7 +547,9 @@ def build_command(binary: str, opts: RunOptions) -> PreparedCommand:
         )
     if opts.task_type == "review":
         sys_parts.append(
-            "Review independently. Test the requirements against the actual code. "
+            "Review independently. Start with the named files and highest-risk requirement. "
+            "Follow only essential references. If a path is absent or denied, state the gap instead of repeatedly searching. "
+            "Test the requirements against the actual code. "
             "Give file:line evidence, a concrete failure case and suggested tests for each "
             "finding. Separate confirmed defects from uncertainties. If none, say so."
         )
@@ -694,10 +700,6 @@ def _apply_json_object(obj: dict[str, Any], state: dict[str, Any]) -> None:
         state["cost_usd"] = float(obj["cost_usd"])
     elif isinstance(obj.get("total_cost_usd"), (int, float)):
         state["cost_usd"] = float(obj["total_cost_usd"])
-    if isinstance(obj.get("total_credits"), (int, float)):
-        state["credits"] = float(obj["total_credits"])
-    elif isinstance(obj.get("credits"), (int, float)) and state["credits"] is None:
-        state["credits"] = float(obj["credits"])
     if isinstance(obj.get("permission_denials"), list) and obj["permission_denials"]:
         state["permission_denials"] = obj["permission_denials"]
     if isinstance(obj.get("num_turns"), int):
@@ -713,6 +715,10 @@ def _apply_json_object(obj: dict[str, Any], state: dict[str, Any]) -> None:
 
     etype = str(obj.get("type", "")).lower()
     if etype == "result" or ("result" in obj and etype in ("", "response")):
+        for key in ("total_credits", "credits"):
+            if valid_amount(obj.get(key)):
+                state["credits"] = float(obj[key])
+                break
         res = obj.get("result")
         if isinstance(res, str) and res.strip():
             state["result_text"] = res

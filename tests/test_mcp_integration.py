@@ -45,6 +45,18 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             await session.initialize()
             yield session
 
+    async def test_local_comparison(self):
+        async with self.connect("nonexistent-qoder-test.exe") as session:
+            result = await call(
+                session,
+                "qoder_compare",
+                baseline="base",
+                scores={"base": {"x": 1}, "new": {"x": 0}},
+                split="holdout",
+            )
+            self.assertEqual(result["best_by_mean"], "new")
+            self.assertFalse((await call(session, "qoder_job_finish", job_id="missing"))["ok"])
+
     async def test_host_mode_schema(self):
         async with self.connect("nonexistent-qoder-test.exe") as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
@@ -57,6 +69,54 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(props["permission_mode"]["default"], "auto")
                 self.assertEqual(modes, expected)
                 self.assertIn("web", tools[name].description)
+
+    @unittest.skipUnless(os.name == "nt", "Windows process wrapper")
+    async def test_warning_and_extension_over_stdio(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / "delay.py"
+            script.write_text(
+                "import time,json,os\nfrom pathlib import Path\n"
+                "with Path('runs').open('a') as f: f.write('run\\n')\n"
+                "print(json.dumps(dict(type='tool_use',tool='Read')),flush=True)\n"
+                "time.sleep(11)\n"
+                "print(json.dumps(dict(type='result',result='finished')))\n"
+            )
+            cmd = Path(td) / "delay.cmd"
+            cmd.write_text(f'@echo off\n"{sys.executable}" "{script}"\n', encoding="utf8")
+            async with self.connect(cmd) as session:
+                start = await call(
+                    session,
+                    "qoder_start",
+                    cwd=str(self.cwd),
+                    prompt="slow job",
+                    mode="local",
+                    task_type="review",
+                    timeout_sec=10,
+                )
+                jid = start["job_id"]
+                warning = await call(session, "qoder_job_wait", job_id=jid, wait_sec=25, include_events=0)
+                self.assertTrue(warning["near_timeout"], warning)
+                self.assertEqual(warning["tools_used"], ["Read"])
+                self.assertGreater(warning["remaining_sec"], 0)
+                self.assertTrue(warning["can_extend"])
+                self.assertEqual(warning["recent_events"], [])
+                self.assertIsNotNone(warning["last_activity_ago_sec"])
+                for limit in (9, 3601):
+                    denied = await call(session, "qoder_job_extend", job_id=jid, timeout_sec=limit)
+                    self.assertFalse(denied["ok"])
+                for _ in range(2):
+                    changed = await call(session, "qoder_job_extend", job_id=jid, timeout_sec=30)
+                    self.assertTrue(changed["ok"], changed)
+                    self.assertEqual(changed["pid"], warning["pid"])
+                    self.assertEqual(changed["timeout_sec"], 30)
+                    self.assertFalse(changed["near_timeout"])
+                final = await call(session, "qoder_job_wait", job_id=jid, wait_sec=20)
+                self.assertEqual(final["status"], "completed", final)
+                self.assertEqual(final["original_timeout_sec"], 10)
+                self.assertEqual(final["timeout_sec"], 30)
+                self.assertGreater(final["duration_sec"], 10)
+                self.assertEqual((self.cwd / "runs").read_text().splitlines(), ["run"])
+                self.assertFalse((await call(session, "qoder_job_extend", job_id=jid, timeout_sec=60))["ok"])
 
     @unittest.skipUnless(os.name == "nt", "Windows wrapper and process tree")
     async def test_cancel_over_stdio(self):

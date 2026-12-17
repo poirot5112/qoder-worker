@@ -37,6 +37,28 @@ import sys, json, time
 from pathlib import Path
 prompt = sys.argv[-1]
 model = sys.argv[sys.argv.index("-m")+1] if "-m" in sys.argv else "default"
+if prompt == "orphan":
+    import subprocess
+    subprocess.run([sys.executable,"middle.py"],check=True)
+    Path("middle_exited").touch()
+    time.sleep(10)
+if prompt == "billing":
+    usage=dict(request_id="req",credits=0.435,billable=True)
+    for _ in range(2):
+        print(json.dumps(dict(type="assistant",message=dict(usage=usage))),flush=True)
+    sys.exit(1)
+if prompt == "controlled":
+    import re
+    instructions=sys.argv[sys.argv.index("--append-system-prompt")+1]
+    line=next(line for line in instructions.splitlines() if "budget.py" in line)
+    directory=Path(line.split("budget.py",1)[1].strip("' ").strip("'"))
+    for i in range(150):
+        if (directory/"finish").exists():
+            Path("final_artifact").touch()
+            break
+        time.sleep(.05)
+    else:
+        sys.exit(1)
 if prompt == "slow":
     Path("started").touch()
     time.sleep(2)
@@ -203,6 +225,113 @@ class RegressionTests(unittest.TestCase):
         manager.cancel(first["job_id"])
         self.assertEqual(manager.wait_or_status(second["job_id"], wait_sec=10)["status"], "completed")
         self.assertTrue((self.repo / "a.txt").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows job objects")
+    def test_cancel_preserves_scope_through_exited_middle_process(self):
+        import shutil
+        import time
+
+        held = self.repo / "held"
+        held.mkdir()
+        (self.repo / "middle.py").write_text(
+            "import sys,subprocess\n"
+            "subprocess.Popen([sys.executable,'../leaf.py'],cwd='held',"
+            "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n",
+            encoding="utf8",
+        )
+        (self.repo / "leaf.py").write_text(
+            "import time\nfrom pathlib import Path\n"
+            "with open('lock','w') as f:\n"
+            "    Path('../leaf').touch()\n"
+            "    time.sleep(2)\n"
+            "Path('../late').touch()\n",
+            encoding="utf8",
+        )
+        job = self.manager.start(self.opts("orphan"))
+        for _ in range(150):
+            if (self.repo / "middle_exited").exists() and (self.repo / "leaf").exists():
+                break
+            time.sleep(0.025)
+        else:
+            self.fail("test process did not start")
+        self.assertTrue(self.manager.cancel(job["job_id"])["termination_confirmed"])
+        shutil.rmtree(held)
+        time.sleep(2.1)
+        self.assertFalse((self.repo / "late").exists())
+
+    def test_deadline_tick_does_not_override_finished_process(self):
+        import io
+        import time
+
+        from qoder_worker.jobs import Job
+
+        class FakeProc:
+            pid = 12345
+            returncode = None
+            stdout = io.StringIO('{"type":"result","result":"done"}\n')
+            stderr = io.StringIO("")
+            _polls = 0
+
+            def poll(self):
+                self._polls += 1
+                if self._polls > 1:
+                    self.returncode = 0
+                return self.returncode
+
+        opts = self.opts("done", read_only=True, output_format="stream-json")
+        job = Job("j1", "fake", opts, str(self.repo), limit_sec=1)
+        job.started = time.monotonic() - 1
+        with patch.object(cli, "spawn_streaming_process", return_value=FakeProc()):
+            output, rc, expired = self.manager._run_process(job, None)
+        self.assertFalse(expired)
+        self.assertEqual(rc, 0)
+        self.assertTrue(output.finished)
+
+    def test_failed_job_stream_recovery(self):
+        job = self.manager.start(self.opts("billing"))
+        result = self.manager.wait_until_done(job["job_id"])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(
+            (result["credit_source"], result["credits"], result["recovered_requests"]),
+            ("partial_recovered", 0.435, 1),
+        )
+        self.assertEqual(history.task_coverage(job["task_id"])["recovered_credits"], 0.435)
+
+    def test_experiment_wrapup(self):
+        job = self.manager.start(self.opts("controlled", task_type="experiment"))
+        jid = job["job_id"]
+        for _ in range(2):
+            signal = self.manager.request_finish(jid)
+            self.assertTrue(signal["ok"], signal)
+            self.assertEqual(signal["status"], "running")
+            self.assertTrue(signal["experiment"]["finish_requested"])
+        result = self.manager.wait_until_done(jid)
+        self.assertTrue((self.repo / "final_artifact").exists(), result)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["credit_source"], "cli_final")
+        self.assertFalse(self.manager.request_finish(jid)["ok"])
+
+    def test_timeout_defaults_and_overrides(self):
+        self.assertEqual(server._timeout(None, "review", ask=True), 900)
+        self.assertEqual(server._timeout(None, None, ask=True), 300)
+        self.assertEqual(server._timeout(None, "experiment", background=True), 2400)
+        self.assertEqual(server._timeout(None, "review", background=True), 1200)
+        self.assertEqual(server._timeout(700, "experiment", background=True), 700)
+        self.assertEqual(server._timeout(300, "review", ask=True), 300)
+        self.assertEqual(server._timeout(9999, "review"), 1650)
+        self.assertEqual(server._timeout(9999, "experiment", background=True), 3600)
+
+    def test_extend_rejects_non_background_and_queued(self):
+        a = self.manager.start(self.opts("slow", read_only=True), stream=False)
+        b = self.manager.start(self.opts("slow", read_only=True))
+        self.assertFalse(self.manager.extend(a["job_id"], 1200)["ok"])
+        self.assertFalse(self.manager.extend(b["job_id"], 1200)["ok"])
+        self.assertEqual(b["remaining_sec"], 600)
+        self.assertEqual(b["run_sec"], 0)
+        self.manager.cancel(b["job_id"])
+        self.manager.cancel(a["job_id"])
+        self.assertFalse(self.manager.extend(b["job_id"], 1200)["ok"])
+        self.assertFalse(self.manager.extend("unknown", 1200)["ok"])
 
     def test_queue_and_cancel(self):
         a = self.manager.start(self.opts("slow", read_only=True))
