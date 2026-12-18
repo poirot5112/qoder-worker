@@ -107,6 +107,38 @@ class DecideTrialsTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             decide_trials((1.0, 2.0))
 
+    def test_default_patience_is_five(self):
+        self.assertFalse(decide_trials([1.0, 2.0, 3.0, 4.0, 5.0])["stop"])
+        stopped = decide_trials([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        self.assertTrue(stopped["stop"])
+        self.assertEqual(stopped["reason"], "patience")
+
+    def test_baseline_anchoring_and_beats_flag(self):
+        # Worse than baseline (142.41) counts toward staleness instead of looking like progress.
+        r1 = decide_trials([144.92, 142.79], baseline=142.41, min_delta=0.4, patience=3, min_trials=2)
+        self.assertFalse(r1["stop"])
+        self.assertFalse(r1["beats_baseline"])
+        r2 = decide_trials([144.92, 142.79, 142.50], baseline=142.41, min_delta=0.4, patience=3, min_trials=3)
+        self.assertTrue(r2["stop"])
+        self.assertEqual(r2["reason"], "patience")
+        self.assertFalse(r2["beats_baseline"])
+        # Beating baseline by >= min_delta resets patience and sets beats_baseline.
+        r3 = decide_trials(
+            [144.92, 142.79, 141.56, 142.02, 141.56, 144.43],
+            baseline=142.41,
+            min_delta=0.4,
+            patience=5,
+            min_trials=5,
+        )
+        self.assertFalse(r3["stop"])
+        self.assertTrue(r3["beats_baseline"])
+        self.assertEqual(r3["best_trial"], 3)
+        # Max direction baseline.
+        rmax = decide_trials([0.7, 0.8, 0.9], direction="max", baseline=0.85, min_delta=0.05)
+        self.assertFalse(rmax["stop"])
+        self.assertTrue(rmax["beats_baseline"])
+        self.assertFalse(decide_trials([], baseline=10.0)["beats_baseline"])
+
     def test_invalid_options(self):
         cases = [
             {"direction": "up"},
@@ -121,6 +153,9 @@ class DecideTrialsTests(unittest.TestCase):
             {"min_delta": float("nan")},
             {"target": float("inf")},
             {"target": "2.0"},
+            {"baseline": True},
+            {"baseline": float("nan")},
+            {"baseline": "10.0"},
         ]
         for kwargs in cases:
             with self.assertRaises((TypeError, ValueError), msg=repr(kwargs)):

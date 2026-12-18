@@ -1,4 +1,4 @@
-# qoder-worker 0.7.1
+# qoder-worker 0.8.0
 
 给 Codex 和 Antigravity 使用的本地 stdio MCP 服务与共享 Skill。你明确委派后，主模型根据任务难度决定分工，Qoder CLI 执行调研、修改或测试，主模型负责验收。默认不设每日额度上限。
 
@@ -37,15 +37,16 @@ Set-Location qoder-worker
 
 1. 首次调用省略 `task_id`。从 `qoder_start` 的启动结果或同步结果取得它。相同目标下的实现、独立审查和追问都显式传回该值。不同目标分开编号，即使位于同一个目录。它只负责统计分组，不会恢复模型记忆、传递提示词或授予权限。复用同一执行上下文另传 `session_id`，独立审查和 web 始终用新会话。
 2. 对于多轮实验，使用 `qoder_start(mode="execution", task_type="experiment", ...)`，明确允许的改动、数据、基线、优化方向、试验次数、超时和停止条件。Qoder 在一次任务中对比候选、保存证据并报告复现方式。轮次由执行者配合管理，服务限制进程超时。不要擅自提交外部评测。
-3. 用 `qoder_job_wait(job_id=..., wait_sec=120, include_events=0, compact=true)` 减少短轮询。成功且报告包含摘要、测试和通过声明时，可省略重复正文。遇到失败、权限拒绝、执行警告、截断或报告不完整会保留正文。任务仍在服务内存中时可传 `compact=false` 取回正文。报告可包含 `metrics`、`artifacts`、`next_steps`，需要核对实际产物。
+3. 用 `qoder_job_wait(job_id=..., wait_sec=240, include_events=0, compact=true)`（单次最长 600 秒，跨过预警点会自动提前唤醒）减少短轮询。成功且报告包含摘要、测试和通过声明时，可省略重复正文。遇到失败、权限拒绝、执行警告、截断或报告不完整会保留正文。任务仍在服务内存中时可传 `compact=false` 取回正文。报告可包含 `metrics`、`artifacts`、`next_steps`，需要核对实际产物。
 4. 终态结果的 `delegation` 汇总已记录的各阶段完成次数、未完成次数、工具调用和 Credits。用 `qoder_stats(task_id=...)` 查看同一目标跨日累计及最近 20 个任务，指定 period 可以缩小范围。省略 task_id 时默认仅统计今天。缺失用量由 `unmetered` 标明。旧版任务保留在全局统计中，没有任务分组。
 5. `execution_warning` 表示没有观察到所需的命令或编辑调用。调用记录和模型自报均不能证明修改正确、测试通过或审查覆盖最新版本。主模型核对真实差异、关键指标、风险及失败原因后再交付。没有执行权限时，不能因提示缺少执行记录就扩大权限。
 
 ## 自适应实验与验收
 
 - 让 Qoder 负责主要实现、基准测量、迭代修复和回归测试。可并行探索互不依赖的方案，写入目录必须分开。主模型检查实际产物，重要改动交给不同模型独立复核。没有执行授权时保持只读。
-- 多轮优化可传 `trial_policy={"direction":"min","min_trials":3,"patience":3,"min_delta":0.01}`。默认最小化，越大越好时选 `max`。默认目标为至少 3 次有意义的尝试，连续 3 次没有实质提升就建议停止。默认 `min_delta=0`，相等不算提升，多次小幅提升可累计。仍有收益时可继续第 4 轮及以后。单次验证不强行扩展。
-- `target` 达标、用户规定的 `max_trials`、时间或资源边界优先，不默认设置轮数上限。硬性次数限制也要写入实际实验脚本。插件将计分助手的命令放入实验指令，要求单个执行者在新一轮前检查，并在每轮后按顺序报告一个开发集分数。助手需要 CLI 能在本地启动插件的 Python 解释器。
+- 多轮优化可传 `trial_policy={"direction":"min","min_trials":3,"patience":5,"min_delta":0.01,"baseline":10.0}`。默认最小化，越大越好时选 `max`。默认目标为至少 3 轮有意义的尝试，连续 5 轮没有实质提升就建议停止；传 `baseline` 时以基线作为初始参照并返回 `beats_baseline`。默认 `min_delta=0`，相等不算提升，多次小幅提升可累计。仍有收益时可继续第 4 轮及以后。单次验证不强行扩展。
+- `target` 达标、用户规定的 `max_trials`、时间或资源边界优先，不默认设置轮数上限。硬性次数限制也要写入实际实验脚本。插件将 POSIX/Git Bash 兼容的计分助手命令放入实验指令（PowerShell 下可在行首加 `&`），要求单个执行者在新一轮前检查，并在每轮后只上报该轮最佳开发集分数（同批并发消融不逐条计入 `patience`）。助手需要 CLI 能在本地启动插件的 Python 解释器。
+- `patience` 停止仅代表本轮方向停滞检查点；若仍有明显差距或新假设，主模型做短平快根因诊断后应沿用同一 `task_id` 发起新一轮聚焦的 Qoder 任务接力实现、消融、审查后补丁、打包与大规模盲测回放，而不是主模型顺手包揽全部重型执行。
 - `qoder_job_wait` 返回的 `experiment` 中可查看 completed_trials、best_trial（从 1 开始）、best_score、stop、reason、finish_requested 和 finish_acknowledged。仅统计已上报的分数。计分临时目录在任务结束时清理，配置、原始数据、最佳版本与复现命令要另存在授权目录。
 - 主模型调用 `qoder_job_finish(job_id=...)` 后继续等待终态，并通过 `experiment.finish_acknowledged` 判断执行者是否已运行计分助手读取该信号（主模型只读轮询不会自动确认）。实验进入最后 10% 时间（最多提前 120 秒）会自动发出相同的收尾请求。续时只撤回尚未确认的自动提醒。信号依赖执行者检查，长命令可能来不及响应；已确认的收尾在到期时可获得一次最多 30 秒的短宽限期（不超过同步 1650 秒 / 后台 3600 秒上限，且期间 `qoder_job_wait` 和终态结果会附带 `finish_grace_sec`），未确认或宽限期满仍会强制终止。用户要求立即取消时用 `qoder_job_cancel`（不等待宽限期）。
 - 例子 `qoder_compare(baseline="base", scores={"base":{"s1":8,"s2":6},"v2":{"s1":5,"s2":7}}, direction="min", split="development")`。各方案必须使用完全相同的场景 ID。该例平均改善 1，但有一个场景退步。比较均值、胜平负、最差值和不利尾部（p95 字段在最大化时对应低端第 5 百分位）。配对差的 95% 正态近似区间只作描述，尤其注意小样本与相关场景。
@@ -134,7 +135,7 @@ web 仍需合法的绝对 cwd 供范围校验和任务归属统计。CLI 从临�
 | qoder_ask | 同步只读调研，支持 local、web、hybrid |
 | qoder_run | 同步执行，默认 auto，可指定只读模式。客户端发送取消通知时终止对应任务 |
 | qoder_start | 后台任务，返回 job_id。支持四种模式和执行任务独立 worktree |
-| qoder_job_wait | 不传 ID 列出当前服务任务，传 ID 等待或查历史。wait_sec=0 立即返回 |
+| qoder_job_wait | 不传 ID 列出当前服务任务，传 ID 等待（单次最长 600 秒，临近超时自动提前唤醒）或查历史。wait_sec=0 立即返回 |
 | qoder_compare | 本地按相同场景比较基线和候选，不调用 CLI |
 | qoder_job_finish | 请求运行中的实验保留结果并正常结束 |
 | qoder_job_extend | 到期前提高运行中后台任务的总时限，最长 3600 秒 |

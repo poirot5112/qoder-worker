@@ -166,6 +166,36 @@ class CliBackendTests(unittest.TestCase):
         self.assertEqual(streamed.session_id, "s2")
         self.assertEqual(streamed.text, "Final answer")
         self.assertEqual(streamed.num_turns, 3)
+        self.assertFalse(streamed.is_error)
+
+        recovered_stream = "\n".join(
+            [
+                json.dumps({"type": "tool_result", "is_error": True, "status": "failed"}),
+                json.dumps({"type": "error", "message": "transient hiccup"}),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": False,
+                        "result": "Recovered answer",
+                        "credits": 1.25,
+                    }
+                ),
+            ]
+        )
+        recovered = parse_cli_output(recovered_stream, "")
+        self.assertFalse(recovered.is_error)
+        self.assertEqual(recovered.text, "Recovered answer")
+        self.assertEqual(recovered.credits, 1.25)
+
+        only_err = parse_cli_output(json.dumps({"type": "error", "message": "fatal"}), "")
+        self.assertTrue(only_err.is_error)
+        self.assertEqual(only_err.text, "fatal")
+
+        res_err = parse_cli_output(
+            json.dumps({"type": "result", "subtype": "error_during_execution", "result": "bad"}), ""
+        )
+        self.assertTrue(res_err.is_error)
 
         plain = parse_cli_output("", "\x1b[31mNot logged in · Please run /login\x1b[0m")
         self.assertIn("Not logged in", plain.text)

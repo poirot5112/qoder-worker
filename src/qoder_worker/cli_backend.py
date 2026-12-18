@@ -705,16 +705,14 @@ def _apply_json_object(obj: dict[str, Any], state: dict[str, Any]) -> None:
     if isinstance(obj.get("num_turns"), int):
         state["num_turns"] = obj["num_turns"]
 
-    if (
-        obj.get("is_error") is True
-        or obj.get("type") == "error"
-        or str(obj.get("status", "")).lower() in {"error", "failed"}
-        or (obj.get("type") == "result" and str(obj.get("subtype", "")).startswith("error"))
-    ):
-        state["is_error"] = True
-
     etype = str(obj.get("type", "")).lower()
     if etype == "result" or ("result" in obj and etype in ("", "response")):
+        # Terminal result is authoritative; earlier mid-stream tool errors must not poison a clean run.
+        state["is_error"] = (
+            obj.get("is_error") is True
+            or str(obj.get("status", "")).lower() in {"error", "failed"}
+            or str(obj.get("subtype", "")).startswith("error")
+        )
         for key in ("total_credits", "credits"):
             if valid_amount(obj.get(key)):
                 state["credits"] = float(obj[key])
@@ -725,6 +723,12 @@ def _apply_json_object(obj: dict[str, Any], state: dict[str, Any]) -> None:
         elif isinstance(obj.get("error"), str) and obj["error"].strip():
             state["result_text"] = obj["error"]
             state["is_error"] = True
+    elif etype == "error":
+        state["is_error"] = True
+        if isinstance(obj.get("message"), str) and obj["message"].strip():
+            state["result_text"] = obj["message"]
+        elif isinstance(obj.get("error"), str) and obj["error"].strip():
+            state["result_text"] = obj["error"]
     elif etype == "assistant":
         msg = obj.get("message")
         extracted = ""
@@ -734,11 +738,11 @@ def _apply_json_object(obj: dict[str, Any], state: dict[str, Any]) -> None:
             extracted = msg
         if extracted.strip():
             state["last_assistant"] = extracted
-    elif isinstance(obj.get("message"), str) and obj["message"].strip() and etype == "error":
-        state["result_text"] = obj["message"]
-        state["is_error"] = True
-    elif isinstance(obj.get("content"), str) and obj["content"].strip() and etype == "":
-        state["last_assistant"] = obj["content"]
+    elif etype in ("", "response"):
+        if obj.get("is_error") is True or str(obj.get("status", "")).lower() in {"error", "failed"}:
+            state["is_error"] = True
+        if isinstance(obj.get("content"), str) and obj["content"].strip() and etype == "":
+            state["last_assistant"] = obj["content"]
 
 
 def _new_state():

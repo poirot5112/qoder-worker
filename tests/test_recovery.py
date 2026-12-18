@@ -116,13 +116,23 @@ class ControllerTests(unittest.TestCase):
             {"trial_policy": {}},
             {"task_type": "experiment", "trial_policy": {"typo": 0}},
             {"task_type": "experiment", "trial_policy": {"max_trials": 0}},
+            {"task_type": "experiment", "trial_policy": {"baseline": True}},
         ]:
             with self.assertRaises(ValueError):
                 route(RunOptions("task", os.getcwd(), **params))
+        routed = route(
+            RunOptions("task", os.getcwd(), task_type="experiment", trial_policy={"baseline": 142.41})
+        )
+        self.assertEqual(routed.trial_policy["baseline"], 142.41)
 
     def test_helper_and_signals(self):
         exp = Experiment({"direction": "max"})
         self.addCleanup(exp.temp.cleanup)
+        self.assertEqual(exp.policy["patience"], 5)
+        text = exp.instructions()
+        cmd_line = next(line for line in text.splitlines() if "budget.py" in line)
+        self.assertFalse(cmd_line.lstrip().startswith("& "), cmd_line)
+        self.assertIn("round's best score", text)
         for i in range(1, 5):
             result = json.loads(
                 subprocess.check_output([sys.executable, "-I", budget.__file__, str(exp.directory), str(i)])

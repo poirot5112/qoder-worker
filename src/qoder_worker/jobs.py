@@ -21,6 +21,7 @@ from .routing import route
 MAX_RETAINED_JOBS = 50
 MAX_SYNC_SEC = 1650
 MAX_BACKGROUND_SEC = 3600
+MAX_WAIT_SEC = 600
 FINISH_GRACE_SEC = 30
 MAX_LINE = 2_000_000
 MAX_STDERR = 64_000
@@ -593,7 +594,7 @@ class JobManager:
             return previous(job_id) or {"ok": False, "status": "not_found", "error": "Unknown job_id"}
         # Return at the warning threshold once, before a long poll can hide the deadline.
         with self._lock:
-            delay = max(0, min(wait_sec, 300))
+            delay = max(0, min(wait_sec, MAX_WAIT_SEC))
             if (
                 job.status in ("queued", "running")
                 and job.background
@@ -602,7 +603,7 @@ class JobManager:
             ):
                 until_warning = job.remaining(time.monotonic()) - job.warning_window()
                 if until_warning > 0:
-                    delay = min(delay, until_warning)
+                    delay = min(delay, until_warning + 0.05)
         job.done.wait(delay)
         with self._lock:
             return self._view(job, include_events)

@@ -71,6 +71,17 @@ if prompt == "unknown" and model != "Auto":
 if prompt == "nested":
     block={"type":"tool_use","name":"Bash"}
     print(json.dumps({"type":"stream_event","event":{"type":"content_block_start","content_block":block}}))
+if prompt == "midstream_err":
+    print(json.dumps({"type": "tool_result", "is_error": True, "status": "failed"}), flush=True)
+    print(json.dumps({"type": "user", "status": "failed"}), flush=True)
+    print(json.dumps({"type": "error", "message": "transient"}), flush=True)
+    print(
+        json.dumps(
+            {"type": "result", "subtype": "success", "is_error": False, "result": "clean finish", "credits": 0.5}
+        ),
+        flush=True,
+    )
+    sys.exit(0)
 if prompt == "partial":
     print(json.dumps({"type":"assistant","message":"not done"}))
     sys.exit(0)
@@ -386,6 +397,18 @@ class RegressionTests(unittest.TestCase):
                 _, _, expired = cancel_mgr._run_process(cancel_job, None)
             self.assertFalse(expired)
             self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_midstream_tool_error_does_not_fail_successful_result(self):
+        from qoder_worker.jobs import MAX_WAIT_SEC
+
+        self.assertEqual(MAX_WAIT_SEC, 600)
+        job = self.manager.start(self.opts("midstream_err", task_type="experiment"))
+        result = self.manager.wait_until_done(job["job_id"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["credits"], 0.5)
+        self.assertEqual(result["delegation"]["experiment"], 1)
+        self.assertEqual(result["delegation"]["incomplete"], 0)
 
     def test_failed_job_stream_recovery(self):
         job = self.manager.start(self.opts("billing"))

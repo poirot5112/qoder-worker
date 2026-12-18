@@ -18,7 +18,7 @@ class Experiment:
         self.reason = None
         self._seq = 0
         self.token = None
-        self.policy = {"direction": "min", "min_trials": 3, "patience": 3, **(policy or {})}
+        self.policy = {"direction": "min", "min_trials": 3, "patience": 5, **(policy or {})}
         (self.directory / "trials.json").write_text(
             json.dumps({"policy": self.policy, "scores": []}), encoding="utf8"
         )
@@ -27,18 +27,18 @@ class Experiment:
         args = [Path(sys.executable), Path(budget.__file__), self.directory]
         words = [p.as_posix() for p in args]
         words.insert(1, "-I")
-        if os.name == "nt":
-            command = "& " + " ".join("'" + word.replace("'", "''") + "'" for word in words)
-        else:
-            command = shlex.join(words)
+        command = shlex.join(words)
+        shell_hint = "shell command (in PowerShell, prepend &)" if os.name == "nt" else "shell command"
         return (
             f"Experiment policy: {json.dumps(self.policy)}. User scope, one-off checks, hard caps and deadlines take priority. "
-            "For iterative optimization, use a single controller. Check BEFORE new trials by running this exact command "
-            f"({'PowerShell' if os.name == 'nt' else 'shell'}):\n{command}\n"
-            "After EACH trial preserve its config, checkpoint and raw metrics, then run the same command "
-            "with one extra numeric argument (development score, never holdout). Its JSON is also the next check. "
-            "On stop=true, a finish request, or a blocker: start no further trials, preserve the best, "
-            "report evidence, remaining gaps and return normally. Otherwise try distinct improvements while productive. "
+            f"For iterative optimization, use a single controller. Check BEFORE new rounds by running this exact {shell_hint}:\n{command}\n"
+            "After EACH optimization round, preserve all configs, checkpoints and raw metrics, then run the same command "
+            "with ONE extra numeric argument (development score, never holdout; if a round sweeps multiple variants "
+            "in parallel, report only the round's best score, never each losing variant separately). Its JSON is also the next check. "
+            "Before stopping on patience, prioritize untested distinct hypothesis families from the task over minor tweaks. "
+            "On stop=true (a stage checkpoint for patience/target/max_trials or a finish request) or a blocker: "
+            "start no further rounds in this run, preserve the best, report tested vs untested hypotheses and remaining gaps "
+            "for the orchestrator, and return normally. Otherwise try distinct improvements while productive. "
             "min_trials is a goal, never a cap. If helper unavailable, report the gap and respect the same bounds manually."
         )
 

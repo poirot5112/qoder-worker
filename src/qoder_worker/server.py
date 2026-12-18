@@ -34,6 +34,9 @@ SERVER_INSTRUCTIONS = (
     "Delegate substantive implementation, distinct candidate trials, tests and independent review. Verify outputs. "
     "Do not impose arbitrary trial caps. Preserve improving runs, compare all artifacts with qoder_compare, "
     "use qoder_job_finish then wait for normal completion instead of cancelling productive experiments. "
+    "When an experiment stops on patience with remaining gaps or a new hypothesis emerges, diagnose the root cause concisely "
+    "then launch a fresh focused Qoder experiment or complex job under the same task_id instead of taking over multi-step "
+    "coding, ablations, packaging, or large blind evaluations yourself. Delegate post-review fixes, tests and packaging too. "
     "Prefer background jobs for reviews or experiments. Omit timeout_sec unless a real limit applies. "
     "Before a progressing job expires, check scope and use qoder_job_extend if permitted. Never override user time limits. "
     "Keep the task_id returned by the first call across stages and follow-ups. Check delegation and report usage. "
@@ -286,10 +289,10 @@ async def qoder_run(
         "Choose mode=local (project), web (public web only), hybrid (both) for read-only research, "
         "or execution for edits and tests (default unless read_only or review). "
         "For iterative benchmarks, pass task_type='experiment' with baseline, metrics, limits and stop criteria. "
-        "trial_policy for experiments: direction min/max, min_trials=3, patience=3, min_delta=0, optional target "
-        "and max_trials only for explicit limits. No automatic hard trial cutoff. "
+        "trial_policy for experiments: direction min/max, min_trials=3, patience=5, min_delta=0, optional baseline, target "
+        "and max_trials only for explicit limits. No automatic hard trial cutoff. Report one round-best dev score per round. "
         "Omit timeout_sec unless constrained: experiment defaults to 2400s, other jobs 1200s. "
-        "Use qoder_job_wait with wait_sec=60 to 180 and include_events=0 for long runs. "
+        "Use qoder_job_wait with wait_sec=180 to 300 (max 600) and include_events=0 for long runs. "
         "For explicit delegation or its follow-ups. Omit task_id for a new goal, reuse it across stages. "
         "task_id only groups jobs and never resumes sessions or grants permissions."
     ),
@@ -364,7 +367,7 @@ async def qoder_start(
 @mcp.tool(
     name="qoder_job_wait",
     description=(
-        "Wait up to `wait_sec` (0 to poll immediately) for a background Qoder job from `qoder_start`, "
+        "Wait up to `wait_sec` (0 to poll immediately, max 600; use 240-300 for long runs) for a background Qoder job from `qoder_start`, "
         "returning live progress events or the final result and `git` summary. "
         "Wait expiry is a poll, not a job timeout. Check remaining_sec and near_timeout even with zero events. "
         "Set compact=true to omit duplicate prose for successful structured reports. "

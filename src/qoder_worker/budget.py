@@ -28,9 +28,10 @@ def decide_trials(
     direction: str = "min",
     min_trials: int = 3,
     max_trials: int | None = None,
-    patience: int = 3,
+    patience: int = 5,
     min_delta: float = 0.0,
     target: float | None = None,
+    baseline: float | None = None,
 ) -> dict:
     if not isinstance(scores, list):
         raise TypeError("scores must be a list")
@@ -46,17 +47,20 @@ def decide_trials(
         raise ValueError("min_delta must be >= 0")
     if target is not None:
         target = _finite_number(target, "target")
+    if baseline is not None:
+        baseline = _finite_number(baseline, "baseline")
 
     sign = 1.0 if direction == "min" else -1.0
-    best = anchor = None
+    best = None
     best_trial = None
+    anchor = baseline
     stale = 0
     for i, value in enumerate(values, 1):
-        if best is None:
-            best, best_trial, anchor = value, i, value
-            continue
-        if sign * value < sign * best:
+        if best is None or sign * value < sign * best:
             best, best_trial = value, i
+        if anchor is None:
+            anchor = value
+            continue
         gain = sign * (anchor - value)
         if gain > 0 and gain >= delta:
             anchor, stale = value, 0
@@ -75,13 +79,16 @@ def decide_trials(
         stop, reason = False, "no_data"
     else:
         stop, reason = False, "continue"
-    return {
+    result = {
         "completed_trials": n,
         "stop": stop,
         "reason": reason,
         "best_trial": best_trial,
         "best_score": best,
     }
+    if baseline is not None:
+        result["beats_baseline"] = bool(best is not None and sign * (baseline - best) > 0)
+    return result
 
 
 def _signal_token(directory):
